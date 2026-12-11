@@ -5,6 +5,7 @@ mod pragma;
 mod pty_manager;
 mod systemd;
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -21,7 +22,8 @@ use mekugi_transport::pb;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
-use tonic::Status;
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tonic::{Status, Streaming};
 use tracing::{error, info, warn};
 
 use crate::code_mode_client::{CodeModeHostClient, HostSupervisor, MAX_CELL_YIELD_TIME_MS};
@@ -104,6 +106,104 @@ impl DevboxBackend for AppState {
             more_output: outcome.more_output,
             error_text: outcome.error_text,
         })
+    }
+
+    async fn exec_stream(
+        &self,
+        mut inbound: Streaming<pb::ExecStreamClientMsg>,
+        outbound: mpsc::Sender<Result<pb::ExecStreamServerMsg, Status>>,
+    ) -> Result<(), Status> {
+        let first = inbound
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("ExecStream closed before start message"))?;
+        let Some(pb::exec_stream_client_msg::Msg::Start(start)) = first.msg else {
+            return Err(Status::invalid_argument(
+                "First ExecStream message must be ExecStreamStart",
+            ));
+        };
+        if start.code.trim().is_empty() {
+            return Err(Status::invalid_argument("'code' must be a non-empty string"));
+        }
+
+        let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Vec<u8>, String>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let pending_reader = pending.clone();
+        let reader_task = tokio::spawn(async move {
+            while let Ok(Some(msg)) = inbound.message().await {
+                if let Some(pb::exec_stream_client_msg::Msg::ToolReply(reply)) = msg.msg
+                    && let Some(tx) = pending_reader.lock().await.remove(&reply.invocation_id)
+                {
+                    let res = match reply.error {
+                        Some(err) => Err(err),
+                        None => Ok(reply.result_json),
+                    };
+                    let _ = tx.send(res);
+                }
+            }
+            for (_, tx) in pending_reader.lock().await.drain() {
+                let _ = tx.send(Err("ExecStream client disconnected".into()));
+            }
+        });
+
+        let out_for_cb = outbound.clone();
+        let pending_for_cb = pending.clone();
+        let handler: code_mode_client::DelegatedToolHandler =
+            Arc::new(move |invocation_id, tool_name, arguments_json| {
+                let out_c = out_for_cb.clone();
+                let pend_c = pending_for_cb.clone();
+                Box::pin(async move {
+                    let (tx, rx) = oneshot::channel();
+                    pend_c.lock().await.insert(invocation_id.clone(), tx);
+                    if out_c
+                        .send(Ok(pb::ExecStreamServerMsg {
+                            msg: Some(pb::exec_stream_server_msg::Msg::ToolCall(
+                                pb::ToolCallDispatch {
+                                    invocation_id: invocation_id.clone(),
+                                    tool_name,
+                                    arguments_json,
+                                },
+                            )),
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        pend_c.lock().await.remove(&invocation_id);
+                        return Err("Failed to dispatch delegated tool call to mekugi-mcp".into());
+                    }
+                    rx.await
+                        .unwrap_or_else(|_| Err("Delegated tool call cancelled".into()))
+                })
+            });
+
+        let outcome = self
+            .client
+            .execute_with_extra_tools(
+                &start.code,
+                Some(start.yield_time_ms),
+                (start.max_output_tokens > 0).then_some(start.max_output_tokens),
+                start.extra_tools,
+                Some(handler),
+            )
+            .await
+            .map_err(Status::internal);
+
+        reader_task.abort();
+        let outcome = outcome?;
+        let _ = outbound
+            .send(Ok(pb::ExecStreamServerMsg {
+                msg: Some(pb::exec_stream_server_msg::Msg::FinalResponse(
+                    pb::ExecResponse {
+                        cell_id: outcome.cell_id,
+                        status: outcome.status,
+                        text: outcome.text,
+                        more_output: outcome.more_output,
+                        error_text: outcome.error_text,
+                    },
+                )),
+            }))
+            .await;
+        Ok(())
     }
 
     async fn wait(&self, req: pb::WaitRequest) -> Result<pb::WaitResponse, Status> {

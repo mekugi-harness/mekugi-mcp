@@ -4,11 +4,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     unsafe {
         std::env::set_var("PROTOC", protoc);
     }
-    let proto_file = "../../proto/devbox_agent_v1.proto";
-    println!("cargo:rerun-if-changed={proto_file}");
+    let proto_files = [
+        "../../proto/devbox_agent_v1.proto",
+        "../../proto/code_mode_v1.proto",
+    ];
+    for proto_file in &proto_files {
+        println!("cargo:rerun-if-changed={proto_file}");
+    }
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
-        .compile_protos(&[proto_file], &["../../proto"])?;
+        .compile_protos(&proto_files, &["../../proto"])?;
     Ok(())
 }

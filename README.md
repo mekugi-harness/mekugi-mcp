@@ -140,7 +140,19 @@ docker compose -f docker-compose.yml -f docker/devbox/compose.plane.yml \
 
 - **`exec(code, box=None, yield_time_ms=10000, max_output_tokens=10000)`**: Runs raw JavaScript in Mekugi's V8 isolate (`codex-code-mode-host`) on the target devbox (defaults to `DEFAULT_BOX`), with nested `tools.exec_command` (supporting both shell `cmd` and shell-free `argv` modes, plus optional `stdin` and `env`), `tools.write_stdin`, and `tools.apply_patch`, plus `// @exec: {...}` pragmas and `text()`/`store()`/`load()`/`exit()`/`yield_control()`.
 - **`wait(cell_id, box=None, yield_time_ms=10000, max_output_tokens=10000, terminate=false)`**: Polls or terminates a yielded `exec` cell. Namespaced `<box>:<cell_id>` IDs route automatically.
-- **`list_boxes()`**: Lists all configured devboxes with default flag, transport, live status/latency, host metadata (`hostname`, `os`, `arch`, `workdir`), labels, description, and active cell/shell counts.
+- **`list_boxes()`**: Lists all configured devboxes (plus any live Docker Cloud Sandboxes when enabled) with default flag, transport, live status/latency, host metadata (`hostname`, `os`, `arch`, `workdir`), labels, description, and active cell/shell counts.
+
+## Tracking `mekugi` `main` (or Commit Refs)
+
+`MEKUGI_VERSION` (Docker build arg / `.env`, `./systemd/install.sh --mekugi-version`, and GitHub Actions `workflow_dispatch`) accepts release tags (e.g. `v0.7.0`), branches (e.g. `main`), or commit SHAs. For non-release refs, `scripts/fetch-mekugi-host.sh` downloads the latest successful `release.yml` CI artifact when a GitHub token is available, and falls back to building `codex-code-mode-host` from source.
+
+## Optional Docker Cloud Sandboxes (`sbx.*`)
+
+Set `DOCKER_ACCESS_TOKEN` or both `DOCKER_USERNAME` and `DOCKER_PAT` on `mekugi-mcp` (or disable explicitly with `DOCKER_SANDBOXES_ENABLED=false`) to enable live Docker Cloud Sandboxes integration:
+
+- **Live lifecycle monitoring**: `mekugi-mcp` monitors sandboxes via the Docker Cloud Sandboxes REST API (`@docker/sbx-api`) and reflects newly created, stopped/paused, resumed, and deleted sandboxes in `list_boxes` immediately without interrupting static devboxes.
+- **Minimal `sbx.*` helpers in code mode**: `sbx.list()`, `sbx.get(name)`, `sbx.create({ image?, kit?, kits?, name?, size?, cpus?, memory_mib?, env?, labels?, pull_policy?, platform?, wait? })`, `sbx.start(name)`, `sbx.stop(name)`, `sbx.pause(name)`, `sbx.delete(name, { force? })`, and `sbx.expose_port(name, port)`.
+- **Custom images**: pass `image` (e.g. `docker.io/yusing/mekugi-dev:latest`) or configure `DOCKER_SANDBOXES_DEFAULT_IMAGE`, then target the created sandbox directly with `exec(box="<box_name>", code=...)`.
 
 ## Local Development & Tests
 

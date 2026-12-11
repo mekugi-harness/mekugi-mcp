@@ -3,11 +3,17 @@ pub mod pb {
     tonic::include_proto!("mekugi.devbox.v1");
 }
 
+#[allow(clippy::result_large_err)]
+pub mod cm_pb {
+    tonic::include_proto!("codex.code_mode.v1");
+}
+
 pub mod box_client;
 pub mod cluster;
 pub mod config;
 pub mod grpc_server;
 pub mod routing;
+pub mod sbx;
 
 #[cfg(feature = "python")]
 mod py_bindings;

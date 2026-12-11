@@ -8,6 +8,7 @@ use crate::box_client::{BoxStatus, CodeModeDocs, ExecOutcome, TransportError};
 use crate::cluster::{ClusterHealth, ClusterManager};
 use crate::config::ClusterConfig;
 use crate::routing;
+use crate::sbx::client::SbxConfig;
 
 fn shared_runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -107,8 +108,10 @@ impl PyClusterTransport {
         let cfg = ClusterConfig::from_json_str(json_str)
             .and_then(|c| c.validate(default_box))
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let sbx_cfg = SbxConfig::from_env().map_err(|e| PyValueError::new_err(e.to_string()))?;
         let _guard = shared_runtime().enter();
-        let manager = ClusterManager::new(cfg, fallback_token).map_err(map_transport_err)?;
+        let manager =
+            ClusterManager::new_with_sbx(cfg, fallback_token, sbx_cfg).map_err(map_transport_err)?;
         Ok(Self {
             manager: Arc::new(manager),
         })
@@ -125,8 +128,10 @@ impl PyClusterTransport {
         let cfg = ClusterConfig::from_file(path)
             .and_then(|c| c.validate(default_box))
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let sbx_cfg = SbxConfig::from_env().map_err(|e| PyValueError::new_err(e.to_string()))?;
         let _guard = shared_runtime().enter();
-        let manager = ClusterManager::new(cfg, fallback_token).map_err(map_transport_err)?;
+        let manager =
+            ClusterManager::new_with_sbx(cfg, fallback_token, sbx_cfg).map_err(map_transport_err)?;
         Ok(Self {
             manager: Arc::new(manager),
         })
@@ -143,8 +148,10 @@ impl PyClusterTransport {
         let cfg = ClusterConfig::single_box(box_name, target.to_owned(), token.map(ToOwned::to_owned))
             .validate(box_name)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let sbx_cfg = SbxConfig::from_env().map_err(|e| PyValueError::new_err(e.to_string()))?;
         let _guard = shared_runtime().enter();
-        let manager = ClusterManager::new(cfg, token).map_err(map_transport_err)?;
+        let manager =
+            ClusterManager::new_with_sbx(cfg, token, sbx_cfg).map_err(map_transport_err)?;
         Ok(Self {
             manager: Arc::new(manager),
         })
@@ -158,6 +165,11 @@ impl PyClusterTransport {
     #[getter]
     fn box_names(&self) -> Vec<String> {
         self.manager.box_names().to_vec()
+    }
+
+    #[getter]
+    fn sbx_enabled(&self) -> bool {
+        self.manager.sbx_enabled()
     }
 
     #[pyo3(signature = (code, box_name=None, yield_time_ms=10_000, max_output_tokens=10_000))]

@@ -734,4 +734,114 @@ impl BoxNode {
             }
         }
     }
+
+    /// Execute code using the bidirectional `ExecStream` RPC so the remote devbox
+    /// can delegate extra nested tool calls (e.g. `sbx_call`) back to `mekugi-mcp`.
+    /// Falls back transparently to unary `Exec` if the remote devbox does not yet
+    /// implement `ExecStream` or uses the legacy HTTP transport.
+    pub async fn exec_with_tool_callback<F, Fut>(
+        &self,
+        code: String,
+        yield_time_ms: u32,
+        max_output_tokens: u32,
+        extra_tools: Vec<String>,
+        callback: F,
+    ) -> Result<ExecOutcome, TransportError>
+    where
+        F: Fn(String, Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<Vec<u8>, String>> + Send + 'static,
+    {
+        let BoxTransport::Grpc(pool) = &self.transport else {
+            return self.exec(code, yield_time_ms, max_output_tokens).await;
+        };
+
+        let clamped_yield = yield_time_ms.min(self.max_yield_time_ms);
+        let timeout = Duration::from_millis((u64::from(clamped_yield) + 60_000).max(90_000));
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<pb::ExecStreamClientMsg>(32);
+        let start_msg = pb::ExecStreamClientMsg {
+            msg: Some(pb::exec_stream_client_msg::Msg::Start(pb::ExecStreamStart {
+                code: code.clone(),
+                yield_time_ms: clamped_yield,
+                max_output_tokens,
+                extra_tools,
+            })),
+        };
+        let _ = tx.send(start_msg).await;
+
+        let mut client = pool.next_client();
+        let req = pool.build_request(tokio_stream::wrappers::ReceiverStream::new(rx), timeout);
+        let mut inbound = match client.exec_stream(req).await {
+            Ok(resp) => resp.into_inner(),
+            Err(status) if status.code() == tonic::Code::Unimplemented => {
+                return self.exec(code, yield_time_ms, max_output_tokens).await;
+            }
+            Err(status) => {
+                return Err(TransportError::Grpc {
+                    box_name: self.config.name.clone(),
+                    message: format!("{}: {}", status.code(), status.message()),
+                });
+            }
+        };
+
+        let cb = std::sync::Arc::new(callback);
+        while let Some(msg) = match inbound.message().await {
+            Ok(m) => m,
+            Err(status) if status.code() == tonic::Code::Unimplemented => {
+                return self.exec(code, yield_time_ms, max_output_tokens).await;
+            }
+            Err(status) => {
+                return Err(TransportError::Grpc {
+                    box_name: self.config.name.clone(),
+                    message: format!("{}: {}", status.code(), status.message()),
+                });
+            }
+        } {
+            match msg.msg {
+                Some(pb::exec_stream_server_msg::Msg::ToolCall(tc)) => {
+                    let cb_c = cb.clone();
+                    let tx_c = tx.clone();
+                    tokio::spawn(async move {
+                        let reply = match (cb_c)(tc.tool_name, tc.arguments_json).await {
+                            Ok(bytes) => pb::ToolCallReply {
+                                invocation_id: tc.invocation_id,
+                                result_json: bytes,
+                                error: None,
+                            },
+                            Err(err) => pb::ToolCallReply {
+                                invocation_id: tc.invocation_id,
+                                result_json: Vec::new(),
+                                error: Some(err),
+                            },
+                        };
+                        let _ = tx_c
+                            .send(pb::ExecStreamClientMsg {
+                                msg: Some(pb::exec_stream_client_msg::Msg::ToolReply(reply)),
+                            })
+                            .await;
+                    });
+                }
+                Some(pb::exec_stream_server_msg::Msg::FinalResponse(body)) => {
+                    return Ok(ExecOutcome {
+                        box_name: self.config.name.clone(),
+                        cell_id: body.cell_id,
+                        status: body.status,
+                        text: body.text,
+                        more_output: body.more_output,
+                        error_text: body.error_text,
+                    });
+                }
+                None => {}
+            }
+        }
+
+        Err(TransportError::Remote {
+            box_name: self.config.name.clone(),
+            status: "500".into(),
+            message: format!(
+                "Box '{}' closed ExecStream without a final response",
+                self.config.name
+            ),
+        })
+    }
 }

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,6 +29,16 @@ pub const DEFAULT_CELL_YIELD_TIME_MS: u32 = 10_000;
 pub const MAX_CELL_YIELD_TIME_MS: u32 = 45_000;
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 10_000;
 const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+
+pub type DelegatedToolHandler = Arc<
+    dyn Fn(
+            String,
+            String,
+            Vec<u8>,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, String>> + Send>>
+        + Send
+        + Sync,
+>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FormattedOutcome {
@@ -324,6 +335,7 @@ struct SessionState {
     session_id: Option<String>,
     supports_catalog_revision: bool,
     catalog_installed: bool,
+    catalog_revision: u64,
     session_task: Option<JoinHandle<()>>,
     subscribe_task: Option<JoinHandle<()>>,
 }
@@ -341,6 +353,7 @@ pub struct CodeModeHostClient {
     active_cells: Arc<Mutex<HashSet<String>>>,
     inflight_calls: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
     cancelled_invocations: Arc<Mutex<HashSet<String>>>,
+    delegated_handlers: Arc<Mutex<HashMap<String, DelegatedToolHandler>>>,
     session_lock: Mutex<()>,
 }
 
@@ -365,12 +378,14 @@ impl CodeModeHostClient {
                 session_id: None,
                 supports_catalog_revision: false,
                 catalog_installed: false,
+                catalog_revision: 0,
                 session_task: None,
                 subscribe_task: None,
             })),
             active_cells: Arc::new(Mutex::new(HashSet::new())),
             inflight_calls: Arc::new(Mutex::new(HashMap::new())),
             cancelled_invocations: Arc::new(Mutex::new(HashSet::new())),
+            delegated_handlers: Arc::new(Mutex::new(HashMap::new())),
             session_lock: Mutex::new(()),
         }
     }
@@ -566,6 +581,7 @@ impl CodeModeHostClient {
         let ch_for_tools = channel.clone();
         let inflight_map = self.inflight_calls.clone();
         let cancelled_map = self.cancelled_invocations.clone();
+        let delegated_map = self.delegated_handlers.clone();
         let state_for_sub = self.state.clone();
         let cells_for_sub = self.active_cells.clone();
         let sub_session_id = session_id.clone();
@@ -583,10 +599,11 @@ impl CodeModeHostClient {
                 let wd_c = workdir.clone();
                 let ch_c = ch_for_tools.clone();
                 let inflight_c = inflight_map.clone();
+                let delegated_c = delegated_map.clone();
                 let inv_id_done = inv_id.clone();
                 let mut guard = inflight_map.lock().await;
                 let handle = tokio::spawn(async move {
-                    handle_nested_tool_call(call, pm_c, wd_c, ch_c).await;
+                    handle_nested_tool_call(call, pm_c, wd_c, ch_c, delegated_c).await;
                     inflight_c.lock().await.remove(&inv_id_done);
                 });
                 guard.insert(inv_id, handle);
@@ -606,6 +623,7 @@ impl CodeModeHostClient {
         st.session_id = Some(session_id);
         st.supports_catalog_revision = supports_catalog_revision;
         st.catalog_installed = false;
+        st.catalog_revision = 0;
         st.session_task = Some(session_task);
         st.subscribe_task = Some(subscribe_task);
         Ok(())
@@ -642,6 +660,18 @@ impl CodeModeHostClient {
         yield_time_ms: Option<u32>,
         max_output_tokens: Option<u32>,
     ) -> Result<FormattedOutcome, String> {
+        self.execute_with_extra_tools(code, yield_time_ms, max_output_tokens, Vec::new(), None)
+            .await
+    }
+
+    pub async fn execute_with_extra_tools(
+        &self,
+        code: &str,
+        yield_time_ms: Option<u32>,
+        max_output_tokens: Option<u32>,
+        extra_tools: Vec<String>,
+        delegated_handler: Option<DelegatedToolHandler>,
+    ) -> Result<FormattedOutcome, String> {
         let parsed = parse_exec_source(code).map_err(|e| e.to_string())?;
         let effective_yield_ms = parsed
             .yield_time_ms
@@ -654,24 +684,67 @@ impl CodeModeHostClient {
             .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
         let effective_max_tokens = requested_tokens.max(100);
 
+        let mut tools_list = self.nested_tools.clone();
+        for extra in &extra_tools {
+            if !tools_list.iter().any(|t| t.name == *extra) {
+                let schema = json!({
+                    "type": "object",
+                    "additionalProperties": true
+                });
+                tools_list.push(cm_pb::ToolDefinition {
+                    name: extra.clone(),
+                    tool_name: Some(cm_pb::ToolName {
+                        name: extra.clone(),
+                        namespace: None,
+                    }),
+                    description: format!("Delegated control-plane tool '{extra}'."),
+                    kind: cm_pb::ToolKind::Function as i32,
+                    input_schema_json: Some(serde_json::to_vec(&schema).unwrap_or_default()),
+                    output_schema_json: None,
+                    pauses_cell_deadline: false,
+                });
+            }
+        }
+
         for attempt in 0..2 {
             let (channel, session_id, supports_rev, catalog_installed) =
                 self.ensure_session().await?;
-            let reuse_catalog = supports_rev && catalog_installed;
+            let has_extra = !extra_tools.is_empty();
+            let reuse_catalog = supports_rev && catalog_installed && !has_extra;
+            let catalog_rev = if supports_rev {
+                if reuse_catalog {
+                    let st = self.state.lock().await;
+                    Some(st.catalog_revision.max(1))
+                } else {
+                    let mut st = self.state.lock().await;
+                    st.catalog_revision = st.catalog_revision.saturating_add(1).max(1);
+                    Some(st.catalog_revision)
+                }
+            } else {
+                None
+            };
+
+            let execution_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
+            if let Some(handler) = &delegated_handler {
+                self.delegated_handlers
+                    .lock()
+                    .await
+                    .insert(execution_id.clone(), handler.clone());
+            }
 
             let request = cm_pb::ExecuteRequest {
                 session_id,
-                execution_id: format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                execution_id: execution_id.clone(),
                 tool_call_id: format!("call-{}", &Uuid::new_v4().simple().to_string()[..12]),
                 source: parsed.code.clone(),
                 enabled_tools: if reuse_catalog {
                     Vec::new()
                 } else {
-                    self.nested_tools.clone()
+                    tools_list.clone()
                 },
                 yield_time_ms: Some(u64::from(effective_yield_ms)),
                 max_output_tokens: Some(u64::from(effective_max_tokens)),
-                catalog_revision: supports_rev.then_some(1),
+                catalog_revision: catalog_rev,
             };
 
             let mut client = GrpcCodeModeClient::new(channel)
@@ -707,6 +780,7 @@ impl CodeModeHostClient {
                     }
 
                     if let Some(status) = stream_err {
+                        self.delegated_handlers.lock().await.remove(&execution_id);
                         if attempt == 0
                             && matches!(
                                 status.code(),
@@ -721,6 +795,7 @@ impl CodeModeHostClient {
                         return Err(format!("Execute failed: {status}"));
                     }
 
+                    self.delegated_handlers.lock().await.remove(&execution_id);
                     let out = outcome.ok_or_else(|| {
                         "codex-code-mode-host ended Execute stream without outcome".to_owned()
                     })?;
@@ -734,6 +809,7 @@ impl CodeModeHostClient {
                     return Ok(formatted);
                 }
                 Err(status) => {
+                    self.delegated_handlers.lock().await.remove(&execution_id);
                     if attempt == 0
                         && matches!(
                             status.code(),
@@ -874,12 +950,56 @@ async fn handle_nested_tool_call(
     pm: Arc<ProcessManager>,
     workdir: PathBuf,
     channel: Channel,
+    delegated_handlers: Arc<Mutex<HashMap<String, DelegatedToolHandler>>>,
 ) {
     let tool_name = call
         .tool_name
         .as_ref()
         .map(|t| t.name.as_str())
         .unwrap_or("");
+
+    if !matches!(tool_name, "exec_command" | "write_stdin" | "apply_patch") {
+        let maybe_handler = delegated_handlers
+            .lock()
+            .await
+            .get(&call.execution_id)
+            .cloned();
+        if let Some(handler) = maybe_handler {
+            let raw_input = call.input_json.unwrap_or_default();
+            let mut client = GrpcCodeModeClient::new(channel)
+                .max_decoding_message_size(MAX_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_MESSAGE_BYTES);
+            match (handler)(call.invocation_id.clone(), tool_name.to_owned(), raw_input).await {
+                Ok(output_json) => {
+                    let _ = client
+                        .complete_tool_call(cm_pb::CompleteToolCallRequest {
+                            session_id: call.session_id,
+                            invocation_id: call.invocation_id,
+                            outcome: Some(
+                                cm_pb::complete_tool_call_request::Outcome::Succeeded(
+                                    cm_pb::ToolCallSucceeded { output_json },
+                                ),
+                            ),
+                        })
+                        .await;
+                }
+                Err(message) => {
+                    let _ = client
+                        .complete_tool_call(cm_pb::CompleteToolCallRequest {
+                            session_id: call.session_id,
+                            invocation_id: call.invocation_id,
+                            outcome: Some(
+                                cm_pb::complete_tool_call_request::Outcome::Failed(
+                                    cm_pb::ToolCallFailed { message },
+                                ),
+                            ),
+                        })
+                        .await;
+                }
+            }
+            return;
+        }
+    }
     let args: serde_json::Value = match &call.input_json {
         Some(bytes) if !bytes.is_empty() => match serde_json::from_slice(bytes) {
             Ok(v) => v,

@@ -20,6 +20,15 @@ NESTED_TOOLS_SECTION = """Nested tools available on `tools`:
 - `await tools.write_stdin({ session_id: number, chars?: string, yield_time_ms?: number, max_output_tokens?: number }): Promise<string>`
 - `await tools.apply_patch(patch: string): Promise<string>` (Codex `*** Begin Patch` ... `*** End Patch` format)"""
 
+SBX_HELPER_SECTION = """Docker Cloud Sandboxes lifecycle helpers available on global `sbx`:
+- `await sbx.list()`: list active/stopped Docker Cloud Sandboxes (returns `{ box_name, name, uid, display_name, status, image, kits, cpus, memory_mib, labels, ports }`).
+- `await sbx.get(name)`: inspect one sandbox by `box_name`, `display_name`, resource `name`, or `uid`.
+- `await sbx.create({ image?, kit?, kits?, name?, size?, cpus?, memory_mib?, env?, labels?, pull_policy?, platform?, wait?, timeout_ms? })`: create a sandbox (supports custom container `image` such as `docker.io/yusing/mekugi-dev:latest`, or `kit` like `"shell"`; `size` accepts `"micro"|"small"|"medium"|"large"|"xl"`; waits until running by default). Newly created sandboxes appear automatically in `list_boxes` and can be targeted with `exec({ box: result.box_name, code })`.
+- `await sbx.start(name, { wait?, timeout_ms? }?)`: resume a stopped/paused sandbox.
+- `await sbx.stop(name, { wait?, timeout_ms? }?)` / `await sbx.pause(name, { wait?, timeout_ms? }?)`: suspend a sandbox in place (preserving memory and disk).
+- `await sbx.delete(name, { force? }?)`: permanently delete a sandbox and remove it from `list_boxes`.
+- `await sbx.expose_port(name, port)`: expose a TCP port and return its public preview URL."""
+
 MCP_BRIDGE_NOTES = (
     "MCP bridge notes:\n"
     "- `yield_time_ms` is capped at 45000 ms to stay within Gemini Web's tool timeout; "
@@ -75,6 +84,7 @@ def render_tool_descriptions(
     docs: ExtractedCodeModeDocs,
     *,
     default_exec_yield_time_ms: int = DEFAULT_CELL_YIELD_TIME_MS,
+    sbx_enabled: bool = False,
 ) -> tuple[str, str]:
     """Render Mekugi's extracted templates into MCP exec and wait tool descriptions."""
     exec_body = (
@@ -84,7 +94,11 @@ def render_tool_descriptions(
         .replace("{{ image_helper }}", docs.image_helper_description)
         .strip()
     )
-    exec_description = f"{exec_body}\n\n{NESTED_TOOLS_SECTION}\n\n{MCP_BRIDGE_NOTES}"
+    sections = [exec_body, NESTED_TOOLS_SECTION]
+    if sbx_enabled:
+        sections.append(SBX_HELPER_SECTION)
+    sections.append(MCP_BRIDGE_NOTES)
+    exec_description = "\n\n".join(sections)
     wait_description = f"{docs.wait_description_template.strip()}\n{WAIT_MCP_ADDENDUM}"
     return exec_description, wait_description
 
@@ -101,6 +115,7 @@ def resolve_mcp_tool_descriptions(
     *,
     docs_path: str | None = None,
     default_exec_yield_time_ms: int = DEFAULT_CELL_YIELD_TIME_MS,
+    sbx_enabled: bool = False,
 ) -> tuple[str, str, str | None]:
     """Resolve (exec_description, wait_description, source_ref) from static file or fallback."""
     resolved_path = docs_path or os.environ.get("CODE_MODE_DOCS_PATH", "").strip()
@@ -109,12 +124,19 @@ def resolve_mcp_tool_descriptions(
             docs = load_extracted_docs_file(resolved_path)
             if docs is not None:
                 exec_desc, wait_desc = render_tool_descriptions(
-                    docs, default_exec_yield_time_ms=default_exec_yield_time_ms
+                    docs,
+                    default_exec_yield_time_ms=default_exec_yield_time_ms,
+                    sbx_enabled=sbx_enabled,
                 )
                 return exec_desc, wait_desc, docs.source_ref
         except Exception as exc:
             logger.warning("Failed to load code-mode docs from %s: %s", resolved_path, exc)
-    return EXEC_TOOL_DESCRIPTION, WAIT_TOOL_DESCRIPTION, None
+    exec_fallback = (
+        f"{EXEC_TOOL_DESCRIPTION}\n\n{SBX_HELPER_SECTION}"
+        if sbx_enabled
+        else EXEC_TOOL_DESCRIPTION
+    )
+    return exec_fallback, WAIT_TOOL_DESCRIPTION, None
 
 
 async def fetch_devbox_tool_descriptions(
@@ -122,6 +144,7 @@ async def fetch_devbox_tool_descriptions(
     cluster_transport: Any,
     default_exec_yield_time_ms: int = DEFAULT_CELL_YIELD_TIME_MS,
     timeout_s: float = 2.0,
+    sbx_enabled: bool = False,
 ) -> tuple[str, str, str] | None:
     """Asynchronously fetch and render live code-mode docs from the default devbox."""
     try:
@@ -132,7 +155,9 @@ async def fetch_devbox_tool_descriptions(
             return None
         docs = ExtractedCodeModeDocs.from_dict(raw)
         exec_desc, wait_desc = render_tool_descriptions(
-            docs, default_exec_yield_time_ms=default_exec_yield_time_ms
+            docs,
+            default_exec_yield_time_ms=default_exec_yield_time_ms,
+            sbx_enabled=sbx_enabled,
         )
         return exec_desc, wait_desc, docs.source_ref
     except Exception as exc:

@@ -7,6 +7,7 @@ package mekugi.devbox.v1;
 // persistent keep-alive connection so one slow Exec/Wait never blocks others.
 service DevboxAgent {
   rpc Exec(ExecRequest) returns (ExecResponse);
+  rpc ExecStream(stream ExecStreamClientMsg) returns (stream ExecStreamServerMsg);
   rpc Wait(WaitRequest) returns (WaitResponse);
   rpc GetInfo(GetInfoRequest) returns (GetInfoResponse);
   rpc GetCodeModeDocs(GetCodeModeDocsRequest) returns (GetCodeModeDocsResponse);
@@ -24,6 +25,39 @@ message ExecResponse {
   string text = 3;
   bool more_output = 4;
   optional string error_text = 5;
+}
+
+message ExecStreamStart {
+  string code = 1;
+  uint32 yield_time_ms = 2;
+  uint32 max_output_tokens = 3;
+  repeated string extra_tools = 4;
+}
+
+message ToolCallReply {
+  string invocation_id = 1;
+  bytes result_json = 2;
+  optional string error = 3;
+}
+
+message ExecStreamClientMsg {
+  oneof msg {
+    ExecStreamStart start = 1;
+    ToolCallReply tool_reply = 2;
+  }
+}
+
+message ToolCallDispatch {
+  string invocation_id = 1;
+  string tool_name = 2;
+  bytes arguments_json = 3;
+}
+
+message ExecStreamServerMsg {
+  oneof msg {
+    ToolCallDispatch tool_call = 1;
+    ExecResponse final_response = 2;
+  }
 }
 
 message WaitRequest {
