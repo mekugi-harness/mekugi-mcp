@@ -184,9 +184,11 @@ def create_mcp_server(
     )
 
     static_docs_path = docs_path or os.environ.get("CODE_MODE_DOCS_PATH", "").strip() or None
+    sbx_enabled = bool(getattr(transport, "sbx_enabled", False))
     exec_description, wait_description, docs_source_ref = resolve_mcp_tool_descriptions(
         docs_path=static_docs_path,
         default_exec_yield_time_ms=DEFAULT_CELL_YIELD_TIME_MS,
+        sbx_enabled=sbx_enabled,
     )
     docs_state: dict[str, Any] = {
         "exec": exec_description,
@@ -213,6 +215,7 @@ def create_mcp_server(
                 refreshed = await fetch_devbox_tool_descriptions(
                     cluster_transport=transport,
                     default_exec_yield_time_ms=DEFAULT_CELL_YIELD_TIME_MS,
+                    sbx_enabled=sbx_enabled,
                 )
                 docs_state["last_attempt_at"] = time.monotonic()
                 if refreshed is not None:

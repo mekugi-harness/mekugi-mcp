@@ -22,6 +22,8 @@ services:
     build:
       context: .
       dockerfile: docker/mcp/Dockerfile
+      args:
+        MEKUGI_VERSION: ${MEKUGI_VERSION:-v0.7.0}
     restart: unless-stopped
     depends_on:
       devbox:
@@ -42,6 +44,12 @@ services:
       OAUTH_REQUIRE_CONSENT: ${OAUTH_REQUIRE_CONSENT:-remember}
       NO_CONFIRMATION_GATE: ${NO_CONFIRMATION_GATE:-true}
       OAUTH_STORAGE_DIR: /data/oauth
+      DOCKER_SANDBOXES_ENABLED: ${DOCKER_SANDBOXES_ENABLED:-}
+      DOCKER_ACCESS_TOKEN: ${DOCKER_ACCESS_TOKEN:-}
+      DOCKER_USERNAME: ${DOCKER_USERNAME:-}
+      DOCKER_PAT: ${DOCKER_PAT:-}
+      DOCKER_SANDBOXES_DEFAULT_IMAGE: ${DOCKER_SANDBOXES_DEFAULT_IMAGE:-}
+      DOCKER_SANDBOXES_POLL_INTERVAL_MS: ${DOCKER_SANDBOXES_POLL_INTERVAL_MS:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       - oauth_data:/data/oauth

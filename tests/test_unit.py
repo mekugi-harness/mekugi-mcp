@@ -227,3 +227,15 @@ async def test_cluster_config_env_and_routing_errors(
 
         with pytest.raises(Exception, match="unknown box 'nope'"):
             await client.call_tool("exec", {"code": 'text("hi");', "box": "nope"})
+
+
+def test_code_mode_docs_include_sbx_only_when_enabled():
+    from mekugi_mcp.code_mode_docs import resolve_mcp_tool_descriptions
+
+    exec_off, _, _ = resolve_mcp_tool_descriptions(sbx_enabled=False)
+    assert "sbx.create(" not in exec_off
+
+    exec_on, _, _ = resolve_mcp_tool_descriptions(sbx_enabled=True)
+    assert "sbx.create(" in exec_on
+    assert "sbx.pause(" in exec_on
+    assert "sbx.delete(" in exec_on

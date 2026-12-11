@@ -1,13 +1,16 @@
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::Stream;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Server;
-use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status, Streaming};
 
 use crate::pb;
 use crate::pb::devbox_agent_server::{DevboxAgent, DevboxAgentServer};
@@ -20,6 +23,13 @@ const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 #[async_trait]
 pub trait DevboxBackend: Send + Sync + 'static {
     async fn exec(&self, req: pb::ExecRequest) -> Result<pb::ExecResponse, Status>;
+    async fn exec_stream(
+        &self,
+        _inbound: Streaming<pb::ExecStreamClientMsg>,
+        _outbound: mpsc::Sender<Result<pb::ExecStreamServerMsg, Status>>,
+    ) -> Result<(), Status> {
+        Err(Status::unimplemented("ExecStream is not implemented by this backend"))
+    }
     async fn wait(&self, req: pb::WaitRequest) -> Result<pb::WaitResponse, Status>;
     async fn get_info(&self) -> Result<pb::GetInfoResponse, Status>;
     async fn get_code_mode_docs(&self) -> Result<pb::GetCodeModeDocsResponse, Status>;
@@ -54,6 +64,9 @@ impl<B: DevboxBackend> DevboxAgentService<B> {
 
 #[tonic::async_trait]
 impl<B: DevboxBackend> DevboxAgent for DevboxAgentService<B> {
+    type ExecStreamStream =
+        Pin<Box<dyn Stream<Item = Result<pb::ExecStreamServerMsg, Status>> + Send + 'static>>;
+
     async fn exec(
         &self,
         request: Request<pb::ExecRequest>,
@@ -61,6 +74,22 @@ impl<B: DevboxBackend> DevboxAgent for DevboxAgentService<B> {
         self.authorize(&request)?;
         let resp = self.backend.exec(request.into_inner()).await?;
         Ok(Response::new(resp))
+    }
+
+    async fn exec_stream(
+        &self,
+        request: Request<Streaming<pb::ExecStreamClientMsg>>,
+    ) -> Result<Response<Self::ExecStreamStream>, Status> {
+        self.authorize(&request)?;
+        let inbound = request.into_inner();
+        let (tx, rx) = mpsc::channel(32);
+        let backend = self.backend.clone();
+        tokio::spawn(async move {
+            if let Err(status) = backend.exec_stream(inbound, tx.clone()).await {
+                let _ = tx.send(Err(status)).await;
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 
     async fn wait(

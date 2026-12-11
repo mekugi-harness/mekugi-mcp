@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::box_client::{BoxNode, BoxStatus, CodeModeDocs, ExecOutcome, TransportError};
 use crate::config::ValidatedClusterConfig;
 use crate::routing::{format_cell_id, parse_cell_route, rewrite_cell_id_in_text};
+use crate::sbx::SbxManager;
+use crate::sbx::client::SbxConfig;
+use crate::sbx::preamble::{SBX_TOOL_NAME, inject_sbx_preamble};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterHealth {
@@ -26,12 +29,21 @@ pub struct ClusterManager {
     default_box: String,
     order: Vec<String>,
     boxes: HashMap<String, Arc<BoxNode>>,
+    sbx: Option<Arc<SbxManager>>,
 }
 
 impl ClusterManager {
     pub fn new(
         validated: ValidatedClusterConfig,
         fallback_token: Option<&str>,
+    ) -> Result<Self, TransportError> {
+        Self::new_with_sbx(validated, fallback_token, None)
+    }
+
+    pub fn new_with_sbx(
+        validated: ValidatedClusterConfig,
+        fallback_token: Option<&str>,
+        sbx_config: Option<SbxConfig>,
     ) -> Result<Self, TransportError> {
         let mut order = Vec::with_capacity(validated.boxes.len());
         let mut boxes = HashMap::with_capacity(validated.boxes.len());
@@ -43,10 +55,23 @@ impl ClusterManager {
             boxes.insert(name, node);
         }
 
+        let sbx = match sbx_config {
+            Some(cfg) => Some(
+                SbxManager::new(cfg, order.iter().cloned())
+                    .map_err(|e| TransportError::Remote {
+                        box_name: "docker-sandboxes".into(),
+                        status: "500".into(),
+                        message: e.to_string(),
+                    })?,
+            ),
+            None => None,
+        };
+
         Ok(Self {
             default_box: validated.default_box,
             order,
             boxes,
+            sbx,
         })
     }
 
@@ -56,6 +81,14 @@ impl ClusterManager {
 
     pub fn box_names(&self) -> &[String] {
         &self.order
+    }
+
+    pub fn sbx_enabled(&self) -> bool {
+        self.sbx.is_some()
+    }
+
+    pub fn sbx_manager(&self) -> Option<&Arc<SbxManager>> {
+        self.sbx.as_ref()
     }
 
     pub fn resolve_box(&self, box_name: Option<&str>) -> Result<Arc<BoxNode>, TransportError> {
@@ -80,14 +113,69 @@ impl ClusterManager {
         yield_time_ms: u32,
         max_output_tokens: u32,
     ) -> Result<ExecOutcome, TransportError> {
-        let node = self.resolve_box(box_name)?;
-        let mut outcome = node.exec(code, yield_time_ms, max_output_tokens).await?;
-        if !outcome.cell_id.is_empty() {
-            let namespaced = format_cell_id(&node.config.name, &outcome.cell_id);
-            outcome.text = rewrite_cell_id_in_text(&outcome.text, &outcome.cell_id, &namespaced);
-            outcome.cell_id = namespaced;
+        let target = box_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.default_box);
+
+        if let Some(node) = self.boxes.get(target) {
+            let mut outcome = if let Some(sbx) = &self.sbx {
+                let prepared = inject_sbx_preamble(&code);
+                let sbx_c = sbx.clone();
+                node.exec_with_tool_callback(
+                    prepared,
+                    yield_time_ms,
+                    max_output_tokens,
+                    vec![SBX_TOOL_NAME.to_owned()],
+                    move |tool_name, args_json| {
+                        let sbx_inner = sbx_c.clone();
+                        async move {
+                            if tool_name == SBX_TOOL_NAME {
+                                sbx_inner.handle_sbx_call(&args_json).await
+                            } else {
+                                Err(format!("Unsupported delegated tool: {tool_name}"))
+                            }
+                        }
+                    },
+                )
+                .await?
+            } else {
+                node.exec(code, yield_time_ms, max_output_tokens).await?
+            };
+            if !outcome.cell_id.is_empty() {
+                let namespaced = format_cell_id(&node.config.name, &outcome.cell_id);
+                outcome.text = rewrite_cell_id_in_text(&outcome.text, &outcome.cell_id, &namespaced);
+                outcome.cell_id = namespaced;
+            }
+            return Ok(outcome);
         }
-        Ok(outcome)
+
+        if let Some(sbx) = &self.sbx {
+            if !sbx.has_box(target).await {
+                let _ = sbx.refresh_now().await;
+            }
+            if sbx.has_box(target).await {
+                let mut outcome = sbx
+                    .exec(target, code, yield_time_ms, max_output_tokens)
+                    .await?;
+                if !outcome.cell_id.is_empty() {
+                    let namespaced = format_cell_id(target, &outcome.cell_id);
+                    outcome.text =
+                        rewrite_cell_id_in_text(&outcome.text, &outcome.cell_id, &namespaced);
+                    outcome.cell_id = namespaced;
+                }
+                return Ok(outcome);
+            }
+        }
+
+        let mut available = self.order.clone();
+        if let Some(sbx) = &self.sbx {
+            available.extend(sbx.box_names().await);
+        }
+        Err(TransportError::UnknownBox {
+            requested: target.to_owned(),
+            available: available.join(", "),
+        })
     }
 
     pub async fn wait(
@@ -99,31 +187,73 @@ impl ClusterManager {
         terminate: bool,
     ) -> Result<ExecOutcome, TransportError> {
         let (target_box, raw_cell_id) = parse_cell_route(cell_id, box_name, &self.default_box)?;
-        let node = self.resolve_box(Some(&target_box))?;
-        let mut outcome = node
-            .wait(raw_cell_id.clone(), yield_time_ms, max_output_tokens, terminate)
-            .await?;
-        let raw_returned = if outcome.cell_id.is_empty() {
-            raw_cell_id
-        } else {
-            outcome.cell_id.clone()
-        };
-        let namespaced = format_cell_id(&node.config.name, &raw_returned);
-        outcome.text = rewrite_cell_id_in_text(&outcome.text, &raw_returned, &namespaced);
-        outcome.cell_id = namespaced;
-        Ok(outcome)
+        if let Some(node) = self.boxes.get(&target_box) {
+            let mut outcome = node
+                .wait(raw_cell_id.clone(), yield_time_ms, max_output_tokens, terminate)
+                .await?;
+            let raw_returned = if outcome.cell_id.is_empty() {
+                raw_cell_id
+            } else {
+                outcome.cell_id.clone()
+            };
+            let namespaced = format_cell_id(&node.config.name, &raw_returned);
+            outcome.text = rewrite_cell_id_in_text(&outcome.text, &raw_returned, &namespaced);
+            outcome.cell_id = namespaced;
+            return Ok(outcome);
+        }
+
+        if let Some(sbx) = &self.sbx
+            && sbx.has_box(&target_box).await
+        {
+            let mut outcome = sbx
+                .wait(
+                    &target_box,
+                    &raw_cell_id,
+                    yield_time_ms,
+                    max_output_tokens,
+                    terminate,
+                )
+                .await?;
+            let raw_returned = if outcome.cell_id.is_empty() {
+                raw_cell_id
+            } else {
+                outcome.cell_id.clone()
+            };
+            let namespaced = format_cell_id(&target_box, &raw_returned);
+            outcome.text = rewrite_cell_id_in_text(&outcome.text, &raw_returned, &namespaced);
+            outcome.cell_id = namespaced;
+            return Ok(outcome);
+        }
+
+        let mut available = self.order.clone();
+        if let Some(sbx) = &self.sbx {
+            available.extend(sbx.box_names().await);
+        }
+        Err(TransportError::UnknownBox {
+            requested: target_box,
+            available: available.join(", "),
+        })
     }
 
-    /// Probe all configured devboxes in parallel with a bounded per-box timeout
-    /// so an offline or slow machine never stalls list_boxes.
+    /// Probe all configured devboxes in parallel (plus any monitored Docker Cloud
+    /// Sandboxes) with a bounded per-box timeout so an offline or slow machine
+    /// never stalls list_boxes.
     pub async fn list_boxes(&self, probe_timeout_ms: u64) -> Vec<BoxStatus> {
         let timeout = Duration::from_millis(probe_timeout_ms.clamp(200, 15_000));
-        let futs = self.order.iter().filter_map(|name| {
+        let static_futs = self.order.iter().filter_map(|name| {
             let node = self.boxes.get(name)?.clone();
             let is_default = name == &self.default_box;
             Some(async move { node.probe_status(is_default, timeout).await })
         });
-        join_all(futs).await
+        if let Some(sbx) = &self.sbx {
+            let sbx_c = sbx.clone();
+            let (mut statuses, sbx_statuses) =
+                tokio::join!(join_all(static_futs), sbx_c.list_box_statuses(timeout));
+            statuses.extend(sbx_statuses);
+            statuses
+        } else {
+            join_all(static_futs).await
+        }
     }
 
     pub async fn health_all(&self, probe_timeout_ms: u64) -> ClusterHealth {

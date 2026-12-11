@@ -31,7 +31,7 @@ Options:
   --run-as <user>            System mode only: run the service as <user> via drop-in
   --bin <path>               Path to a prebuilt mekugi-devbox binary (skips cargo build)
   --rebuild                  Force rebuilding mekugi-devbox even if target/release exists
-  --mekugi-version <tag>     Mekugi release tag for codex-code-mode-host (default: v0.7.0)
+  --mekugi-version <ref>     Mekugi release tag, branch (e.g. main), or commit SHA for codex-code-mode-host (default: v0.7.0)
   --skip-host-download       Do not download codex-code-mode-host or extract docs
   --grpc-addr <host:port>    Initial DEVBOX_GRPC_ADDR in new env file (default: 127.0.0.1:50052)
   --http-port <port|"">      Initial DEVBOX_PORT in new env file (default: 8080; empty disables HTTP)
@@ -49,7 +49,7 @@ while [[ $# -gt 0 ]]; do
     --run-as) RUN_AS_USER="${2:?--run-as requires a username}"; shift 2 ;;
     --bin) BIN_PATH="${2:?--bin requires a path}"; shift 2 ;;
     --rebuild) REBUILD=true; shift ;;
-    --mekugi-version) MEKUGI_VERSION="${2:?--mekugi-version requires a tag}"; shift 2 ;;
+    --mekugi-version) MEKUGI_VERSION="${2:?--mekugi-version requires a tag, branch, or commit SHA}"; shift 2 ;;
     --skip-host-download) SKIP_HOST_DOWNLOAD=true; shift ;;
     --grpc-addr) GRPC_ADDR="${2:?--grpc-addr requires host:port}"; shift 2 ;;
     --http-port) HTTP_PORT="${2?--http-port requires a value}"; shift 2 ;;
@@ -166,17 +166,24 @@ fi
 mkdir -p "$BIN_DIR" "$SHARE_DIR" "$CONF_DIR" "$UNIT_DIR"
 install -m 0755 "$BIN_PATH" "${BIN_DIR}/mekugi-devbox"
 
-# 2. Download codex-code-mode-host + extract code-mode docs (matches docker/devbox/Dockerfile)
+# 2. Fetch/build codex-code-mode-host + extract code-mode docs (matches docker/devbox/Dockerfile)
 if [[ "$SKIP_HOST_DOWNLOAD" == false ]]; then
   ARCH="$(detect_arch)"
-  TAR_URL="https://github.com/${MEKUGI_REPO}/releases/download/${MEKUGI_VERSION}/mekugi-native_linux_${ARCH}.tar.gz"
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_DIR"' EXIT
 
-  echo "Downloading codex-code-mode-host (${MEKUGI_VERSION}, linux/${ARCH})..."
-  curl -fsSL "$TAR_URL" | tar -xz -C "$TMP_DIR" codex-code-mode-host SOURCE_REVISION
-  install -m 0755 "${TMP_DIR}/codex-code-mode-host" "${BIN_DIR}/codex-code-mode-host"
-  install -m 0644 "${TMP_DIR}/SOURCE_REVISION" "${SHARE_DIR}/SOURCE_REVISION"
+  CARGO_FOR_HOST="${CARGO_BIN:-$(command -v cargo || true)}"
+  FETCH_ARGS=(
+    --repo "$MEKUGI_REPO"
+    --version "$MEKUGI_VERSION"
+    --arch "$ARCH"
+    --bin-out "${BIN_DIR}/codex-code-mode-host"
+    --rev-out "${SHARE_DIR}/SOURCE_REVISION"
+  )
+  if [[ -n "$CARGO_FOR_HOST" ]]; then
+    FETCH_ARGS+=(--cargo "$CARGO_FOR_HOST")
+  fi
+  "${REPO_ROOT}/scripts/fetch-mekugi-host.sh" "${FETCH_ARGS[@]}"
 
   REV="$(tr -d '[:space:]' < "${SHARE_DIR}/SOURCE_REVISION")"
   DESC_URL="https://raw.githubusercontent.com/${MEKUGI_REPO}/${REV}/codex-rs/code-mode-protocol/src/description.rs"
