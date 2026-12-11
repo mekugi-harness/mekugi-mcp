@@ -360,6 +360,10 @@ impl SbxClient {
         &self.config
     }
 
+    pub async fn invalidate_endpoint_token(&self, uid: &str) {
+        self.endpoint_tokens.write().await.remove(uid);
+    }
+
     async fn management_token(&self) -> Result<String, SbxError> {
         match &self.config.auth {
             SbxAuthConfig::Bearer(tok) => Ok(tok.clone()),

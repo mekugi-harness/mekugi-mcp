@@ -188,9 +188,16 @@ impl DevboxBackend for AppState {
             .await
             .map_err(Status::internal);
 
-        reader_task.abort();
-        let outcome = outcome?;
-        let _ = outbound
+        let outcome = match outcome {
+            Ok(o) => o,
+            Err(err) => {
+                reader_task.abort();
+                return Err(err);
+            }
+        };
+        let cell_id = outcome.cell_id.clone();
+        let is_running = outcome.status == "running" && !cell_id.is_empty();
+        let send_res = outbound
             .send(Ok(pb::ExecStreamServerMsg {
                 msg: Some(pb::exec_stream_server_msg::Msg::FinalResponse(
                     pb::ExecResponse {
@@ -203,6 +210,17 @@ impl DevboxBackend for AppState {
                 )),
             }))
             .await;
+        if is_running && send_res.is_ok() {
+            // Keep the bidirectional stream and reply reader alive while the yielded
+            // cell runs so in-flight and subsequent delegated tool calls succeed.
+            let keeper = tokio::spawn(async move {
+                let _outbound_hold = outbound;
+                let _ = reader_task.await;
+            });
+            self.client.attach_cell_stream_guard(&cell_id, keeper).await;
+        } else {
+            reader_task.abort();
+        }
         Ok(())
     }
 
