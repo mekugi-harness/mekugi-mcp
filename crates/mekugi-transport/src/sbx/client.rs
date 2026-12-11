@@ -132,10 +132,39 @@ impl SbxConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SandboxResources {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_u32_or_string")]
     pub cpus: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_u32_or_string")]
     pub memory_mib: Option<u32>,
+}
+
+fn deserialize_opt_u32_or_string<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<Value>::deserialize(deserializer)?;
+    match opt {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid u32 number: {n}"))),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                trimmed
+                    .parse::<u32>()
+                    .map(Some)
+                    .map_err(|e| serde::de::Error::custom(format!("invalid u32 string '{s}': {e}")))
+            }
+        }
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "expected integer or string, got {other}"
+        ))),
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -268,6 +297,13 @@ pub struct ExecProcessResult {
     pub stdout: String,
     pub stderr: String,
     pub incomplete: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessOutputPage {
+    pub text: String,
+    pub next_resume_from: Option<String>,
+    pub exit_code: Option<i32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -511,7 +547,14 @@ impl SbxClient {
             });
 
         if let Some(image) = effective_image {
-            body.insert("image".into(), Value::String(image));
+            // Docker Cloud Sandboxes distinguishes managed image resource names
+            // ("images/<id>" -> "image") from OCI registry refs (e.g.
+            // "docker.io/yusing/mekugi-dev:latest" -> "imageRef").
+            if image.starts_with("images/") {
+                body.insert("image".into(), Value::String(image));
+            } else {
+                body.insert("imageRef".into(), Value::String(image));
+            }
         }
 
         if !params.kits.is_empty() {
@@ -521,7 +564,7 @@ impl SbxClient {
                 .map(|k| json!({ "artifact": { "ref": k } }))
                 .collect();
             body.insert("kits".into(), Value::Array(kits_json));
-        } else if !body.contains_key("image") {
+        } else if !body.contains_key("image") && !body.contains_key("imageRef") {
             let default_kit = self
                 .config
                 .default_kit
@@ -828,7 +871,10 @@ impl SbxClient {
             body.insert("env".into(), json!(e));
         }
         if tty {
-            body.insert("pty".into(), json!({ "cols": 120, "rows": 40 }));
+            body.insert(
+                "pty".into(),
+                json!({ "initialSize": { "cols": 120, "rows": 40 } }),
+            );
         }
         let url = format!("{endpoint}/v1/processes");
         let resp = Self::check_response(
@@ -896,7 +942,8 @@ impl SbxClient {
         &self,
         rec: &SandboxRecord,
         process_id: &str,
-    ) -> Result<(String, Option<i32>), SbxError> {
+        resume_from: Option<&str>,
+    ) -> Result<ProcessOutputPage, SbxError> {
         let endpoint = rec
             .core
             .endpoint
@@ -905,16 +952,20 @@ impl SbxClient {
             .ok_or_else(|| SbxError::Other("Sandbox has no active endpoint".into()))?;
         let token = self.endpoint_token(rec).await?;
         let url = format!("{endpoint}/v1/processes/{process_id}/output");
+        let mut req = self
+            .http
+            .get(&url)
+            .header(AUTHORIZATION, format!("Bearer {token}"));
+        if let Some(cursor) = resume_from.filter(|s| !s.is_empty()) {
+            req = req.query(&[("resumeFrom", cursor)]);
+        }
         let resp = Self::check_response(
-            self.http
-                .get(&url)
-                .header(AUTHORIZATION, format!("Bearer {token}"))
-                .send()
-                .await?,
+            req.send().await?,
         )
         .await?;
         let text = resp.text().await.unwrap_or_default();
         let mut out = String::new();
+        let mut next_resume_from: Option<String> = None;
         let mut exit_code: Option<i32> = None;
         for line in text.lines() {
             let trimmed = line.trim();
@@ -922,8 +973,22 @@ impl SbxClient {
                 continue;
             }
             if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(chunks) = val.get("chunks").and_then(Value::as_array) {
+                    for chunk in chunks {
+                        out.push_str(&decode_proto_bytes(chunk.get("data")));
+                    }
+                }
                 if let Some(chunk) = val.get("chunk") {
                     out.push_str(&decode_proto_bytes(chunk.get("data")));
+                }
+                if let Some(cursor) = val.get("nextResumeFrom") {
+                    if let Some(s) = cursor.as_str() {
+                        if !s.is_empty() {
+                            next_resume_from = Some(s.to_owned());
+                        }
+                    } else if let Some(n) = cursor.as_u64() {
+                        next_resume_from = Some(n.to_string());
+                    }
                 }
                 if let Some(ex) = val.get("exited") {
                     exit_code = Some(ex.get("exitCode").and_then(Value::as_i64).unwrap_or(0) as i32);
@@ -943,7 +1008,11 @@ impl SbxClient {
                 }
             }
         }
-        Ok((out, exit_code))
+        Ok(ProcessOutputPage {
+            text: out,
+            next_resume_from,
+            exit_code,
+        })
     }
 }
 
