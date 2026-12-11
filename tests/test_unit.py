@@ -39,6 +39,25 @@ def test_exec_tool_docs_include_argv_stdin_env() -> None:
         assert "env?: Record<string, string>" in desc
 
 
+def test_exec_tool_docs_include_code_mode_client_example() -> None:
+    for desc in (
+        EXEC_TOOL_DESCRIPTION,
+        render_tool_descriptions(
+            ExtractedCodeModeDocs(
+                source_repo="mekugi-harness/mekugi",
+                source_ref="test-ref",
+                exec_description_template="Run JS",
+                wait_description_template="Wait on cell",
+                image_helper_description="img",
+            )
+        )[0],
+    ):
+        assert "For clients already in code mode" in desc
+        assert 'text(await tools.exec_command(${JSON.stringify({ cmd })}));' in desc
+        assert "text(await tools.mcp__Devbox__exec({ code }));" in desc
+        assert "For native MCP clients" in desc
+
+
 def test_sanitize_gemini_schema_strips_forbidden_keys() -> None:
     raw = {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -72,6 +91,7 @@ async def test_mcp_list_tools_gemini_safe_and_no_gate() -> None:
     assert by_name["exec"].input_schema["properties"]["box"]["type"] == "string"
     assert "box" not in by_name["exec"].input_schema.get("required", [])
     assert "box" in by_name["wait"].input_schema["properties"]
+    assert "For clients already in code mode" in by_name["exec"].description
 
     for tool in tools:
         assert tool.annotations is not None
