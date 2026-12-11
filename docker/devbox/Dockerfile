@@ -1,4 +1,4 @@
-FROM ubuntu:26.04 AS rust-builder
+FROM ubuntu:26.04 AS rust-base
 
 ARG TARGETARCH
 ENV DEBIAN_FRONTEND=noninteractive
@@ -7,12 +7,38 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     git \
+    jq \
     pkg-config \
+    unzip \
     && rm -rf /var/lib/apt/lists/*
 
 ENV PATH="/root/.cargo/bin:${PATH}"
 RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
 
+FROM rust-base AS mekugi-host
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+ARG TARGETARCH
+ARG MEKUGI_VERSION=v0.7.0
+ARG MEKUGI_REPO=mekugi-harness/mekugi
+
+COPY scripts/fetch-mekugi-host.sh /usr/local/bin/fetch-mekugi-host.sh
+RUN --mount=type=secret,id=GITHUB_TOKEN \
+    --mount=type=cache,id=cargo-registry,target=/root/.cargo/registry \
+    --mount=type=cache,id=cargo-git,target=/root/.cargo/git \
+    --mount=type=cache,id=mekugi-host-target-${TARGETARCH},target=/tmp/mekugi-target \
+    MEKUGI_CARGO_TARGET_DIR=/tmp/mekugi-target \
+    /usr/local/bin/fetch-mekugi-host.sh \
+      --repo "${MEKUGI_REPO}" \
+      --version "${MEKUGI_VERSION}" \
+      --arch "${TARGETARCH}" \
+      --bin-out /out/codex-code-mode-host \
+      --rev-out /out/SOURCE_REVISION
+
+FROM rust-base AS rust-builder
+
+ARG TARGETARCH
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY proto ./proto
@@ -54,14 +80,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && chown ubuntu:ubuntu /workspace \
     && rm -rf /var/lib/apt/lists/*
 
-# Pull prebuilt codex-code-mode-host and its SOURCE_REVISION from Mekugi GitHub Release.
-RUN set -eu; \
-    mkdir -p /usr/local/share/mekugi; \
-    url="https://github.com/${MEKUGI_REPO}/releases/download/${MEKUGI_VERSION}/mekugi-native_linux_${TARGETARCH}.tar.gz"; \
-    curl -fsSL "$url" | tar -xz -C /usr/local/share/mekugi codex-code-mode-host SOURCE_REVISION; \
-    mv /usr/local/share/mekugi/codex-code-mode-host /usr/local/bin/codex-code-mode-host; \
-    chmod +x /usr/local/bin/codex-code-mode-host; \
-    /usr/local/bin/codex-code-mode-host --help >/dev/null
+# Copy resolved codex-code-mode-host and SOURCE_REVISION (release tag, branch, or commit SHA).
+COPY --from=mekugi-host /out/codex-code-mode-host /usr/local/bin/codex-code-mode-host
+COPY --from=mekugi-host /out/SOURCE_REVISION /usr/local/share/mekugi/SOURCE_REVISION
 
 # Bootstrap user environment and Linuxbrew as non-root user ubuntu.
 USER ubuntu
