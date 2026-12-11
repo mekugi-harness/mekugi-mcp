@@ -142,6 +142,19 @@ docker compose -f docker-compose.yml -f docker/devbox/compose.plane.yml \
 - **`wait(cell_id, box=None, yield_time_ms=10000, max_output_tokens=10000, terminate=false)`**: Polls or terminates a yielded `exec` cell. Namespaced `<box>:<cell_id>` IDs route automatically.
 - **`list_boxes()`**: Lists all configured devboxes (plus any live Docker Cloud Sandboxes when enabled) with default flag, transport, live status/latency, host metadata (`hostname`, `os`, `arch`, `workdir`), labels, description, and active cell/shell counts.
 
+For clients already in code mode (calling MCP tools from JavaScript), keep the
+outer client code separate from the inner Devbox script:
+
+```js
+const cmd = "pwd";
+const code = `text(await tools.exec_command(${JSON.stringify({ cmd })}));`;
+text(await tools.mcp__Devbox__exec({ code }));
+```
+
+Use the MCP tool name exposed by your client. `JSON.stringify` safely serializes
+dynamic arguments into the inner JavaScript source. Native MCP clients, such as
+Gemini Web, can call `exec` directly with the inner `code` string.
+
 ## Tracking `mekugi` `main` (or Commit Refs)
 
 `MEKUGI_VERSION` (Docker build arg / `.env`, `./systemd/install.sh --mekugi-version`, and GitHub Actions `workflow_dispatch`) accepts release tags (e.g. `v0.7.0`), branches (e.g. `main`), or commit SHAs. For non-release refs, `scripts/fetch-mekugi-host.sh` downloads the latest successful `release.yml` CI artifact when a GitHub token is available, and falls back to building `codex-code-mode-host` from source.

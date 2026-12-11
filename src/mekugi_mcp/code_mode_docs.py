@@ -38,6 +38,16 @@ MCP_BRIDGE_NOTES = (
     "rather than binary media blocks."
 )
 
+CODE_MODE_CLIENT_EXAMPLE = """For clients already in code mode (calling MCP tools from JavaScript), keep the outer client code separate from the inner Devbox script. For example:
+```js
+const cmd = "pwd";
+const code = `text(await tools.exec_command(${JSON.stringify({ cmd })}));`;
+text(await tools.mcp__Devbox__exec({ code }));
+```
+Use the MCP tool name exposed by your client (the name above is an example).
+`JSON.stringify` safely serializes dynamic arguments into the inner JavaScript source.
+For native MCP clients, call `exec` directly with the inner `code` string."""
+
 WAIT_MCP_ADDENDUM = (
     "- Set `terminate: true` to stop the running cell.\n"
     "- Unread output from exited shell sessions is retained for 10 minutes."
@@ -53,7 +63,7 @@ EXEC_TOOL_DESCRIPTION = """Run JavaScript code in Mekugi's V8 code-mode isolate 
 - Optional first-line pragma: `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 10000}`.
 - Global helpers: `text(value)`, `exit()`, `store(key, value)`, `load(key)`, `notify(value)`, `yield_control()`, `setTimeout`, `clearTimeout`, `ALL_TOOLS`.
 - Always print results you want returned with `text(...)`.
-- If the script is still running after `yield_time_ms` (capped at 45000 ms), the response includes a `cell_id`; continue with `wait`."""
+- If the script is still running after `yield_time_ms` (capped at 45000 ms), the response includes a `cell_id`; continue with `wait`.""" + "\n\n" + CODE_MODE_CLIENT_EXAMPLE
 
 WAIT_TOOL_DESCRIPTION = """Wait on a running `exec` cell, read its next output page, or terminate it.
 - Pass `cell_id` from a previous `exec` or `wait` response.
@@ -97,7 +107,7 @@ def render_tool_descriptions(
     sections = [exec_body, NESTED_TOOLS_SECTION]
     if sbx_enabled:
         sections.append(SBX_HELPER_SECTION)
-    sections.append(MCP_BRIDGE_NOTES)
+    sections.extend((MCP_BRIDGE_NOTES, CODE_MODE_CLIENT_EXAMPLE))
     exec_description = "\n\n".join(sections)
     wait_description = f"{docs.wait_description_template.strip()}\n{WAIT_MCP_ADDENDUM}"
     return exec_description, wait_description
