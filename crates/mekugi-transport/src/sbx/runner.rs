@@ -923,8 +923,7 @@ async fn run_sandbox_exec_command(
     let workdir = args
         .get("workdir")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("/workspace");
+        .filter(|s| !s.is_empty());
     let env: BTreeMap<String, String> = args
         .get("env")
         .and_then(Value::as_object)
@@ -966,7 +965,7 @@ async fn run_sandbox_exec_command(
     let start = Instant::now();
 
     let proc_id = client
-        .create_process(rec, cmd, Some(workdir), env_opt, tty)
+        .create_process(rec, cmd, workdir, env_opt, tty)
         .await
         .map_err(|e| e.to_string())?;
     if let Some(input) = stdin_data {
@@ -1206,7 +1205,7 @@ print("Success. Updated the following files:\n" + "\n".join(changed))
                 script.into(),
                 encoded,
             ],
-            Some("/workspace"),
+            None,
             None,
             Duration::from_secs(30),
         )
