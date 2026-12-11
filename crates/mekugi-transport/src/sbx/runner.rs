@@ -116,13 +116,14 @@ impl LocalCodeModeHost {
         drop(listener);
 
         let listen_addr = format!("127.0.0.1:{port}");
+        let listen_url = format!("grpc://{listen_addr}");
         info!(
-            "Spawning local codex-code-mode-host ({}) on {listen_addr} for Docker Sandboxes",
+            "Spawning local codex-code-mode-host ({}) on {listen_url} for Docker Sandboxes",
             bin.display()
         );
         let mut child = Command::new(&bin)
             .arg("--listen")
-            .arg(&listen_addr)
+            .arg(&listen_url)
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("Failed to spawn {}: {e}", bin.display()))?;
