@@ -171,17 +171,30 @@ impl SbxManager {
             reg.uid_to_box_name.clear();
 
             let mut used_names: HashSet<String> = self.static_box_names.clone();
-            let mut new_entries: Vec<(String, SandboxEntry)> = Vec::with_capacity(records.len());
-
-            for rec in records {
-                let box_name = if let Some(prev) = existing_by_uid.get(&rec.uid)
+            // Pass 1: reserve existing aliases for all surviving sandbox UIDs so a
+            // newly created sandbox listed first cannot steal a live box name.
+            let mut assigned_names: Vec<Option<String>> = vec![None; records.len()];
+            for (idx, rec) in records.iter().enumerate() {
+                if let Some(prev) = existing_by_uid.get(&rec.uid)
                     && !used_names.contains(&prev.box_name)
                 {
-                    prev.box_name.clone()
-                } else {
-                    choose_box_name(&rec, &used_names)
+                    used_names.insert(prev.box_name.clone());
+                    assigned_names[idx] = Some(prev.box_name.clone());
+                }
+            }
+
+            // Pass 2: allocate unique aliases for new UIDs (or surviving UIDs whose
+            // prior name collided with a static box).
+            let mut new_entries: Vec<(String, SandboxEntry)> = Vec::with_capacity(records.len());
+            for (idx, rec) in records.into_iter().enumerate() {
+                let box_name = match assigned_names[idx].take() {
+                    Some(existing_name) => existing_name,
+                    None => {
+                        let chosen = choose_box_name(&rec, &used_names);
+                        used_names.insert(chosen.clone());
+                        chosen
+                    }
                 };
-                used_names.insert(box_name.clone());
 
                 let entry = if let Some(mut prev) = existing_by_uid.remove(&rec.uid) {
                     prev.box_name = box_name.clone();
@@ -689,7 +702,23 @@ fn choose_box_name(rec: &SandboxRecord, used: &HashSet<String>) -> String {
         short_uid
     };
     let head: String = base.chars().take(64usize.saturating_sub(suffix.len() + 1)).collect();
-    format!("{head}-{suffix}")
+    let candidate = format!("{head}-{suffix}");
+    if !used.contains(&candidate) {
+        return candidate;
+    }
+    let mut n = 2usize;
+    loop {
+        let extra = format!("-{n}");
+        let trimmed: String = candidate
+            .chars()
+            .take(64usize.saturating_sub(extra.len()))
+            .collect();
+        let next = format!("{trimmed}{extra}");
+        if !used.contains(&next) {
+            return next;
+        }
+        n += 1;
+    }
 }
 
 fn record_to_summary(box_name: &str, rec: &SandboxRecord) -> SandboxSummary {

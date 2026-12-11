@@ -13,7 +13,7 @@ REBUILD=false
 RUN_AS_USER=""
 BIN_PATH=""
 MEKUGI_REPO="mekugi-harness/mekugi"
-MEKUGI_VERSION="v0.7.0"
+MEKUGI_VERSION="main"
 GRPC_ADDR="127.0.0.1:50052"
 HTTP_PORT="8080"
 WORKDIR=""
@@ -31,7 +31,7 @@ Options:
   --run-as <user>            System mode only: run the service as <user> via drop-in
   --bin <path>               Path to a prebuilt mekugi-devbox binary (skips cargo build)
   --rebuild                  Force rebuilding mekugi-devbox even if target/release exists
-  --mekugi-version <ref>     Mekugi release tag, branch (e.g. main), or commit SHA for codex-code-mode-host (default: v0.7.0)
+  --mekugi-version <ref>     Mekugi release tag, branch (e.g. main), or commit SHA for codex-code-mode-host (default: main)
   --skip-host-download       Do not download codex-code-mode-host or extract docs
   --grpc-addr <host:port>    Initial DEVBOX_GRPC_ADDR in new env file (default: 127.0.0.1:50052)
   --http-port <port|"">      Initial DEVBOX_PORT in new env file (default: 8080; empty disables HTTP)
@@ -133,16 +133,17 @@ generate_token() {
 }
 
 # 1. Resolve or build mekugi-devbox binary
+CARGO_BIN="$(command -v cargo || true)"
+if [[ -z "$CARGO_BIN" && -n "${SUDO_USER:-}" ]]; then
+  SUDO_HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
+  if [[ -x "${SUDO_HOME}/.cargo/bin/cargo" ]]; then
+    CARGO_BIN="${SUDO_HOME}/.cargo/bin/cargo"
+  fi
+fi
+
 if [[ -z "$BIN_PATH" ]]; then
   DEFAULT_RELEASE_BIN="${REPO_ROOT}/target/release/mekugi-devbox"
   if [[ "$REBUILD" == true || ! -x "$DEFAULT_RELEASE_BIN" ]]; then
-    CARGO_BIN="$(command -v cargo || true)"
-    if [[ -z "$CARGO_BIN" && -n "${SUDO_USER:-}" ]]; then
-      SUDO_HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
-      if [[ -x "${SUDO_HOME}/.cargo/bin/cargo" ]]; then
-        CARGO_BIN="${SUDO_HOME}/.cargo/bin/cargo"
-      fi
-    fi
     if [[ -z "$CARGO_BIN" ]]; then
       echo "Error: cargo not found and --bin was not provided." >&2
       echo "Build with 'cargo build --release --locked -p mekugi-devbox' and pass --bin target/release/mekugi-devbox." >&2
@@ -172,18 +173,26 @@ if [[ "$SKIP_HOST_DOWNLOAD" == false ]]; then
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_DIR"' EXIT
 
-  CARGO_FOR_HOST="${CARGO_BIN:-$(command -v cargo || true)}"
+  HOST_BIN_OUT="${TMP_DIR}/codex-code-mode-host"
+  HOST_REV_OUT="${TMP_DIR}/SOURCE_REVISION"
   FETCH_ARGS=(
     --repo "$MEKUGI_REPO"
     --version "$MEKUGI_VERSION"
     --arch "$ARCH"
-    --bin-out "${BIN_DIR}/codex-code-mode-host"
-    --rev-out "${SHARE_DIR}/SOURCE_REVISION"
+    --bin-out "$HOST_BIN_OUT"
+    --rev-out "$HOST_REV_OUT"
   )
-  if [[ -n "$CARGO_FOR_HOST" ]]; then
-    FETCH_ARGS+=(--cargo "$CARGO_FOR_HOST")
+  if [[ -n "$CARGO_BIN" ]]; then
+    FETCH_ARGS+=(--cargo "$CARGO_BIN")
   fi
-  "${REPO_ROOT}/scripts/fetch-mekugi-host.sh" "${FETCH_ARGS[@]}"
+  if [[ "$USER_MODE" == false && -n "${SUDO_USER:-}" ]]; then
+    chown "$SUDO_USER" "$TMP_DIR"
+    sudo -u "$SUDO_USER" -H "${REPO_ROOT}/scripts/fetch-mekugi-host.sh" "${FETCH_ARGS[@]}"
+  else
+    "${REPO_ROOT}/scripts/fetch-mekugi-host.sh" "${FETCH_ARGS[@]}"
+  fi
+  install -m 0755 "$HOST_BIN_OUT" "${BIN_DIR}/codex-code-mode-host"
+  install -m 0644 "$HOST_REV_OUT" "${SHARE_DIR}/SOURCE_REVISION"
 
   REV="$(tr -d '[:space:]' < "${SHARE_DIR}/SOURCE_REVISION")"
   DESC_URL="https://raw.githubusercontent.com/${MEKUGI_REPO}/${REV}/codex-rs/code-mode-protocol/src/description.rs"

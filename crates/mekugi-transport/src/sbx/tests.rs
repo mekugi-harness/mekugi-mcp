@@ -536,3 +536,58 @@ async fn test_sbx_lifecycle_monitor_and_exec_stream_delegation() {
     devbox.stop().await;
     mock_handle.abort();
 }
+
+#[tokio::test]
+async fn test_reconcile_preserves_surviving_alias_when_newcomer_listed_first() {
+    use crate::sbx::SbxManager;
+    use crate::sbx::client::{SandboxRecord, SbxAuthConfig};
+    use std::collections::HashSet;
+
+    let cfg = SbxConfig {
+        base_url: "http://127.0.0.1:1".into(),
+        auth_url: "http://127.0.0.1:1/v2/auth/token".into(),
+        auth: SbxAuthConfig::Bearer("tok".into()),
+        poll_interval: Duration::from_secs(3600),
+        default_image: None,
+        default_kit: None,
+    };
+    let mut static_names = HashSet::new();
+    static_names.insert("api".to_owned());
+    let mgr = SbxManager::new(cfg, static_names).unwrap();
+
+    let mk_rec = |uid: &str, display_name: &str| -> SandboxRecord {
+        serde_json::from_value(json!({
+            "name": format!("sandboxes/{uid}"),
+            "uid": uid,
+            "displayName": display_name,
+            "core": {
+                "status": "RUNNING",
+                "endpoint": { "uri": format!("http://127.0.0.1:9/{uid}") }
+            }
+        }))
+        .unwrap()
+    };
+
+    // First reconcile: static box 'api' forces sandbox uid-1 ("api") to alias 'sbx-api'.
+    mgr.reconcile(vec![mk_rec("uid-1", "api")]).await;
+    assert!(mgr.has_box("sbx-api").await);
+
+    // Second reconcile: newcomer uid-2 named "sbx-api" appears BEFORE surviving uid-1.
+    // Surviving uid-1 MUST keep 'sbx-api', while newcomer gets a disambiguated alias.
+    mgr.reconcile(vec![mk_rec("uid-2", "sbx-api"), mk_rec("uid-1", "api")])
+        .await;
+
+    let statuses = mgr.list_box_statuses(Duration::from_secs(2)).await;
+    assert_eq!(statuses.len(), 2);
+    let surviving = statuses
+        .iter()
+        .find(|b| b.labels.get("sbx.uid").map(String::as_str) == Some("uid-1"))
+        .expect("uid-1 present");
+    let newcomer = statuses
+        .iter()
+        .find(|b| b.labels.get("sbx.uid").map(String::as_str) == Some("uid-2"))
+        .expect("uid-2 present");
+    assert_eq!(surviving.name, "sbx-api");
+    assert_ne!(newcomer.name, "sbx-api");
+    assert_ne!(newcomer.name, "api");
+}

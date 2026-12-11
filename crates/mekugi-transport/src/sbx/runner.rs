@@ -205,7 +205,7 @@ pub struct SbxSandboxSession {
     host: Arc<LocalCodeModeHost>,
     client: Arc<SbxClient>,
     sbx_dispatcher: SbxCallDispatcher,
-    record: tokio::sync::RwLock<SandboxRecord>,
+    record: Arc<tokio::sync::RwLock<SandboxRecord>>,
     state: Arc<Mutex<SessionState>>,
     session_lock: Mutex<()>,
     active_cells: Arc<Mutex<HashSet<String>>>,
@@ -231,7 +231,7 @@ impl SbxSandboxSession {
             host,
             client,
             sbx_dispatcher,
-            record: tokio::sync::RwLock::new(record),
+            record: Arc::new(tokio::sync::RwLock::new(record)),
             state: Arc::new(Mutex::new(SessionState {
                 channel: None,
                 session_id: None,
@@ -249,7 +249,16 @@ impl SbxSandboxSession {
     }
 
     pub async fn update_record(&self, rec: SandboxRecord) {
-        *self.record.write().await = rec;
+        let endpoint_changed = {
+            let mut guard = self.record.write().await;
+            let changed = guard.core.endpoint.as_ref().map(|e| e.uri.as_str())
+                != rec.core.endpoint.as_ref().map(|e| e.uri.as_str());
+            *guard = rec.clone();
+            changed
+        };
+        if endpoint_changed {
+            self.client.invalidate_endpoint_token(&rec.uid).await;
+        }
     }
 
     pub async fn active_cell_count(&self) -> u32 {
@@ -387,7 +396,7 @@ impl SbxSandboxSession {
         let ch_c = channel.clone();
         let proc_map = self.process_sessions.clone();
         let next_pid = self.next_proc_id.clone();
-        let rec_lock = Arc::new(tokio::sync::RwLock::new(self.record.read().await.clone()));
+        let rec_lock = self.record.clone();
         let state_for_sub = self.state.clone();
         let cells_for_sub = self.active_cells.clone();
         let sub_sid = session_id.clone();
@@ -949,26 +958,6 @@ async fn run_sandbox_exec_command(
     let env_opt = (!env.is_empty()).then_some(&env);
     let start = Instant::now();
 
-    if !tty && stdin_data.is_none() {
-        let timeout = Duration::from_millis(yield_ms.clamp(1_000, 60_000) + 5_000);
-        let res = client
-            .exec_process(rec, cmd, Some(workdir), env_opt, timeout)
-            .await
-            .map_err(|e| e.to_string())?;
-        let wall = start.elapsed().as_secs_f64();
-        let mut combined = res.stdout;
-        if !res.stderr.is_empty() {
-            if !combined.is_empty() && !combined.ends_with('\n') {
-                combined.push('\n');
-            }
-            combined.push_str(&res.stderr);
-        }
-        return Ok(format!(
-            "Wall time: {wall:.4} seconds\nProcess exited with code {}\nOutput:\n{combined}",
-            res.exit_code
-        ));
-    }
-
     let proc_id = client
         .create_process(rec, cmd, Some(workdir), env_opt, tty)
         .await
@@ -1111,32 +1100,69 @@ while i < len(lines):
             move_to = Path(lines[i][13:].strip())
             i += 1
         orig = path.read_text(encoding="utf-8").splitlines()
+        raw_orig = path.read_text(encoding="utf-8")
+        newline = "\r\n" if "\r\n" in raw_orig else "\n"
+        had_trailing_nl = raw_orig.endswith("\r\n") or raw_orig.endswith("\n")
         hunks = []
-        while i < len(lines) and not lines[i].startswith("*** "):
+        while i < len(lines) and (lines[i].strip() == "*** End of File" or not lines[i].startswith("*** ")):
             if lines[i].startswith("@@"):
+                header = lines[i][2:].strip()
                 i += 1
                 hunk = []
-                while i < len(lines) and not lines[i].startswith("@@") and not lines[i].startswith("*** "):
+                end_of_file = False
+                while i < len(lines) and not lines[i].startswith("@@"):
+                    if lines[i].strip() == "*** End of File":
+                        end_of_file = True
+                        i += 1
+                        break
+                    if lines[i].startswith("*** "):
+                        break
                     hunk.append(lines[i])
                     i += 1
-                hunks.append(hunk)
+                hunks.append((header, hunk, end_of_file))
             else:
                 i += 1
-        cur = orig
-        for h in hunks:
+        cur = list(orig)
+        cursor = 0
+        for header, h, end_of_file in hunks:
+            search_start = cursor
+            context_found_at = None
+            if header:
+                for k in range(cursor, len(cur)):
+                    if header in cur[k]:
+                        context_found_at = k
+                        search_start = k
+                        break
+                if context_found_at is None:
+                    sys.exit(f"Failed to find context header '{header}' in {path}")
             old = [l[1:] for l in h if l.startswith((" ", "-"))]
             new = [l[1:] for l in h if l.startswith((" ", "+"))]
-            idx = -1
-            for k in range(len(cur) - len(old) + 1):
-                if cur[k:k+len(old)] == old:
-                    idx = k
-                    break
+            if not old:
+                insert_pos = (context_found_at + 1) if (context_found_at is not None and not end_of_file) else len(cur)
+                cur[insert_pos:insert_pos] = new
+                cursor = insert_pos + len(new)
+                continue
+            def find_sub(start_idx, eof):
+                if eof:
+                    pos = len(cur) - len(old)
+                    if pos >= start_idx and cur[pos:pos+len(old)] == old:
+                        return pos
+                    return -1
+                for k in range(start_idx, len(cur) - len(old) + 1):
+                    if cur[k:k+len(old)] == old:
+                        return k
+                return -1
+            idx = find_sub(search_start, end_of_file)
+            if idx < 0 and not header and not end_of_file and search_start > 0:
+                idx = find_sub(0, False)
             if idx < 0:
                 sys.exit(f"Failed to match hunk in {path}")
             cur = cur[:idx] + new + cur[idx+len(old):]
+            cursor = idx + len(new)
         target = move_to or path
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("\n".join(cur) + ("\n" if cur else ""), encoding="utf-8")
+        rendered = newline.join(cur) + (newline if (cur and (had_trailing_nl or not raw_orig)) else "")
+        target.write_text(rendered, encoding="utf-8")
         if move_to and move_to != path:
             path.unlink(missing_ok=True)
         changed.append(f"M {target}")

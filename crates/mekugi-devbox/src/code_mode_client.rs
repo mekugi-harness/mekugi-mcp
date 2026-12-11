@@ -354,6 +354,8 @@ pub struct CodeModeHostClient {
     inflight_calls: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
     cancelled_invocations: Arc<Mutex<HashSet<String>>>,
     delegated_handlers: Arc<Mutex<HashMap<String, DelegatedToolHandler>>>,
+    cell_execution_ids: Arc<Mutex<HashMap<String, String>>>,
+    cell_stream_guards: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
     session_lock: Mutex<()>,
 }
 
@@ -386,7 +388,36 @@ impl CodeModeHostClient {
             inflight_calls: Arc::new(Mutex::new(HashMap::new())),
             cancelled_invocations: Arc::new(Mutex::new(HashSet::new())),
             delegated_handlers: Arc::new(Mutex::new(HashMap::new())),
+            cell_execution_ids: Arc::new(Mutex::new(HashMap::new())),
+            cell_stream_guards: Arc::new(Mutex::new(HashMap::new())),
             session_lock: Mutex::new(()),
+        }
+    }
+
+    /// Attach a background stream keeper task for a yielded cell so its delegated
+    /// tool callback stream stays alive until the cell reaches terminal state.
+    pub async fn attach_cell_stream_guard(&self, cell_id: &str, guard: JoinHandle<()>) {
+        let still_active = self.active_cells.lock().await.contains(cell_id);
+        if !still_active {
+            guard.abort();
+            return;
+        }
+        if let Some(prev) = self
+            .cell_stream_guards
+            .lock()
+            .await
+            .insert(cell_id.to_owned(), guard)
+        {
+            prev.abort();
+        }
+    }
+
+    async fn cleanup_cell_delegation(&self, cell_id: &str) {
+        if let Some(exec_id) = self.cell_execution_ids.lock().await.remove(cell_id) {
+            self.delegated_handlers.lock().await.remove(&exec_id);
+        }
+        if let Some(guard) = self.cell_stream_guards.lock().await.remove(cell_id) {
+            guard.abort();
         }
     }
 
@@ -457,6 +488,9 @@ impl CodeModeHostClient {
 
         let state_for_session = self.state.clone();
         let cells_for_session = self.active_cells.clone();
+        let cell_execs_for_session = self.cell_execution_ids.clone();
+        let delegated_for_session = self.delegated_handlers.clone();
+        let guards_for_session = self.cell_stream_guards.clone();
         let inflight_for_session = self.inflight_calls.clone();
         let cancelled_for_session = self.cancelled_invocations.clone();
         let channel_for_ack = channel.clone();
@@ -505,6 +539,16 @@ impl CodeModeHostClient {
                         }
                         Some(cm_pb::session_event::Event::CellClosed(closed)) => {
                             cells_for_session.lock().await.remove(&closed.cell_id);
+                            if let Some(exec_id) =
+                                cell_execs_for_session.lock().await.remove(&closed.cell_id)
+                            {
+                                delegated_for_session.lock().await.remove(&exec_id);
+                            }
+                            if let Some(guard) =
+                                guards_for_session.lock().await.remove(&closed.cell_id)
+                            {
+                                guard.abort();
+                            }
                         }
                         _ => {}
                     },
@@ -534,6 +578,11 @@ impl CodeModeHostClient {
                 if st.session_id.as_deref() == Some(sid.as_str()) {
                     st.session_id = None;
                     cells_for_session.lock().await.clear();
+                    cell_execs_for_session.lock().await.clear();
+                    delegated_for_session.lock().await.clear();
+                    for (_, g) in guards_for_session.lock().await.drain() {
+                        g.abort();
+                    }
                 }
             }
         });
@@ -756,6 +805,7 @@ impl CodeModeHostClient {
                     let mut stream = resp.into_inner();
                     let mut outcome: Option<cm_pb::ExecutionOutcome> = None;
                     let mut stream_err: Option<tonic::Status> = None;
+                    let mut started_cell_id: Option<String> = None;
 
                     loop {
                         match stream.message().await {
@@ -763,7 +813,17 @@ impl CodeModeHostClient {
                                 Some(cm_pb::execute_event::Event::Started(started)) => {
                                     self.state.lock().await.catalog_installed = true;
                                     if !started.cell_id.is_empty() {
-                                        self.active_cells.lock().await.insert(started.cell_id);
+                                        started_cell_id = Some(started.cell_id.clone());
+                                        self.active_cells
+                                            .lock()
+                                            .await
+                                            .insert(started.cell_id.clone());
+                                        if delegated_handler.is_some() {
+                                            self.cell_execution_ids
+                                                .lock()
+                                                .await
+                                                .insert(started.cell_id, execution_id.clone());
+                                        }
                                     }
                                 }
                                 Some(cm_pb::execute_event::Event::Outcome(out)) => {
@@ -781,6 +841,9 @@ impl CodeModeHostClient {
 
                     if let Some(status) = stream_err {
                         self.delegated_handlers.lock().await.remove(&execution_id);
+                        if let Some(cid) = started_cell_id {
+                            self.cleanup_cell_delegation(&cid).await;
+                        }
                         if attempt == 0
                             && matches!(
                                 status.code(),
@@ -795,16 +858,23 @@ impl CodeModeHostClient {
                         return Err(format!("Execute failed: {status}"));
                     }
 
-                    self.delegated_handlers.lock().await.remove(&execution_id);
                     let out = outcome.ok_or_else(|| {
                         "codex-code-mode-host ended Execute stream without outcome".to_owned()
                     })?;
                     let formatted = format_execution_outcome(&out, false);
-                    if matches!(
+                    let is_terminal = matches!(
                         formatted.status.as_str(),
                         "completed" | "terminated" | "missing"
-                    ) {
+                    );
+                    if is_terminal {
                         self.active_cells.lock().await.remove(&formatted.cell_id);
+                        self.delegated_handlers.lock().await.remove(&execution_id);
+                        self.cleanup_cell_delegation(&formatted.cell_id).await;
+                    } else if delegated_handler.is_some() && !formatted.cell_id.is_empty() {
+                        self.cell_execution_ids
+                            .lock()
+                            .await
+                            .insert(formatted.cell_id.clone(), execution_id.clone());
                     }
                     return Ok(formatted);
                 }
@@ -901,6 +971,7 @@ impl CodeModeHostClient {
             "completed" | "terminated" | "missing"
         ) {
             self.active_cells.lock().await.remove(&formatted.cell_id);
+            self.cleanup_cell_delegation(&formatted.cell_id).await;
         }
         Ok(formatted)
     }
@@ -908,6 +979,11 @@ impl CodeModeHostClient {
     async fn close_streams_locked(&self) {
         for (_, h) in self.inflight_calls.lock().await.drain() {
             h.abort();
+        }
+        self.cell_execution_ids.lock().await.clear();
+        self.delegated_handlers.lock().await.clear();
+        for (_, g) in self.cell_stream_guards.lock().await.drain() {
+            g.abort();
         }
         self.cancelled_invocations.lock().await.clear();
         let mut st = self.state.lock().await;
