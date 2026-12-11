@@ -98,6 +98,7 @@ async fn mock_create(
     let id = format!("sbx-{n:04}");
     let display_name = body.get("displayName").cloned().unwrap_or(Value::Null);
     let image = body.get("image").cloned().unwrap_or(Value::Null);
+    let image_ref = body.get("imageRef").cloned().unwrap_or(Value::Null);
     let resources = body
         .get("resources")
         .cloned()
@@ -128,6 +129,7 @@ async fn mock_create(
             "labels": labels,
             "etag": format!("etag-{n}-1"),
             "image": image,
+            "imageRef": image_ref,
             "createdAt": "2026-12-11T00:00:00Z"
         }
     });
@@ -590,4 +592,34 @@ async fn test_reconcile_preserves_surviving_alias_when_newcomer_listed_first() {
     assert_eq!(surviving.name, "sbx-api");
     assert_ne!(newcomer.name, "sbx-api");
     assert_ne!(newcomer.name, "api");
+}
+
+#[test]
+fn test_deserialize_live_cloud_sandbox_record_with_string_memory_mib_and_image_ref() {
+    use crate::sbx::client::SandboxRecord;
+
+    let payload = json!({
+        "name": "sandboxes/sbx_001m9j69n2ye9vfe1pm0q50r0tv",
+        "uid": "sbx_001m9j69n2ye9vfe1pm0q50r0tv",
+        "displayName": "mekugi-stale-edits",
+        "core": {
+            "createdAt": "2026-12-11T09:18:07.267332Z",
+            "endpoint": {
+                "uri": "https://21417-001m9j69n2ye9vfe1pm0q50r0tv.sbx.sandboxes-cloud.docker.com",
+                "protocol": "http"
+            },
+            "etag": "\"a8ef32a6\"",
+            "imageRef": "docker.io/yusing/mekugi-dev:latest",
+            "platform": { "architecture": "amd64", "os": "linux" },
+            "resources": { "cpus": 8, "memoryMib": "16384" },
+            "status": "running"
+        }
+    });
+    let rec: SandboxRecord = serde_json::from_value(payload).expect("decode live sandbox");
+    assert_eq!(rec.core.resources.as_ref().unwrap().cpus, Some(8));
+    assert_eq!(rec.core.resources.as_ref().unwrap().memory_mib, Some(16384));
+    assert_eq!(
+        rec.image_display().as_deref(),
+        Some("docker.io/yusing/mekugi-dev:latest")
+    );
 }

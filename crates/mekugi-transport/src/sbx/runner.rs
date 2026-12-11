@@ -209,9 +209,15 @@ pub struct SbxSandboxSession {
     state: Arc<Mutex<SessionState>>,
     session_lock: Mutex<()>,
     active_cells: Arc<Mutex<HashSet<String>>>,
-    process_sessions: Arc<Mutex<HashMap<i64, String>>>,
+    process_sessions: Arc<Mutex<HashMap<i64, TrackedProcess>>>,
     next_proc_id: Arc<AtomicI64>,
     nested_tools: Vec<cm_pb::ToolDefinition>,
+}
+
+#[derive(Debug, Clone)]
+struct TrackedProcess {
+    process_id: String,
+    resume_from: Option<String>,
 }
 
 impl std::fmt::Debug for SbxSandboxSession {
@@ -805,7 +811,7 @@ async fn handle_sandbox_tool_call(
     rec: SandboxRecord,
     client: Arc<SbxClient>,
     sbx_dispatcher: SbxCallDispatcher,
-    process_sessions: Arc<Mutex<HashMap<i64, String>>>,
+    process_sessions: Arc<Mutex<HashMap<i64, TrackedProcess>>>,
     next_proc_id: Arc<AtomicI64>,
     channel: Channel,
 ) {
@@ -910,7 +916,7 @@ async fn run_sandbox_exec_command(
     client: &SbxClient,
     rec: &SandboxRecord,
     args: &Value,
-    process_sessions: &Arc<Mutex<HashMap<i64, String>>>,
+    process_sessions: &Arc<Mutex<HashMap<i64, TrackedProcess>>>,
     next_proc_id: &Arc<AtomicI64>,
 ) -> Result<String, String> {
     let workdir = args
@@ -971,13 +977,17 @@ async fn run_sandbox_exec_command(
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(yield_ms.min(45_000));
     let mut accumulated = String::new();
+    let mut resume_from: Option<String> = None;
     loop {
-        let (chunk, exited) = client
-            .read_process_output(rec, &proc_id)
+        let page = client
+            .read_process_output(rec, &proc_id, resume_from.as_deref())
             .await
             .map_err(|e| e.to_string())?;
-        accumulated.push_str(&chunk);
-        if let Some(code) = exited {
+        accumulated.push_str(&page.text);
+        if page.next_resume_from.is_some() {
+            resume_from = page.next_resume_from;
+        }
+        if let Some(code) = page.exit_code {
             let wall = start.elapsed().as_secs_f64();
             return Ok(format!(
                 "Wall time: {wall:.4} seconds\nProcess exited with code {code}\nOutput:\n{accumulated}"
@@ -985,7 +995,13 @@ async fn run_sandbox_exec_command(
         }
         if tokio::time::Instant::now() >= deadline {
             let sid = next_proc_id.fetch_add(1, Ordering::SeqCst);
-            process_sessions.lock().await.insert(sid, proc_id);
+            process_sessions.lock().await.insert(
+                sid,
+                TrackedProcess {
+                    process_id: proc_id,
+                    resume_from,
+                },
+            );
             let wall = start.elapsed().as_secs_f64();
             return Ok(format!(
                 "Wall time: {wall:.4} seconds\nProcess running with session ID {sid}\nOutput:\n{accumulated}"
@@ -999,18 +1015,20 @@ async fn run_sandbox_write_stdin(
     client: &SbxClient,
     rec: &SandboxRecord,
     args: &Value,
-    process_sessions: &Arc<Mutex<HashMap<i64, String>>>,
+    process_sessions: &Arc<Mutex<HashMap<i64, TrackedProcess>>>,
 ) -> Result<String, String> {
     let sid = args
         .get("session_id")
         .and_then(Value::as_i64)
         .ok_or_else(|| "write_stdin requires 'session_id'".to_owned())?;
-    let proc_id = process_sessions
+    let tracked = process_sessions
         .lock()
         .await
         .get(&sid)
         .cloned()
         .ok_or_else(|| format!("Unknown sandbox session ID {sid}"))?;
+    let proc_id = tracked.process_id;
+    let mut resume_from = tracked.resume_from;
     let chars = args.get("chars").and_then(Value::as_str).unwrap_or("");
     let yield_ms = args
         .get("yield_time_ms")
@@ -1028,19 +1046,27 @@ async fn run_sandbox_write_stdin(
     if yield_ms > 0 {
         tokio::time::sleep(Duration::from_millis(yield_ms.min(500))).await;
     }
-    let (output, exited) = client
-        .read_process_output(rec, &proc_id)
+    let page = client
+        .read_process_output(rec, &proc_id, resume_from.as_deref())
         .await
         .map_err(|e| e.to_string())?;
+    if page.next_resume_from.is_some() {
+        resume_from = page.next_resume_from;
+    }
     let wall = start.elapsed().as_secs_f64();
-    if let Some(code) = exited {
+    if let Some(code) = page.exit_code {
         process_sessions.lock().await.remove(&sid);
         Ok(format!(
-            "Wall time: {wall:.4} seconds\nProcess exited with code {code}\nOutput:\n{output}"
+            "Wall time: {wall:.4} seconds\nProcess exited with code {code}\nOutput:\n{}",
+            page.text
         ))
     } else {
+        if let Some(entry) = process_sessions.lock().await.get_mut(&sid) {
+            entry.resume_from = resume_from;
+        }
         Ok(format!(
-            "Wall time: {wall:.4} seconds\nProcess running with session ID {sid}\nOutput:\n{output}"
+            "Wall time: {wall:.4} seconds\nProcess running with session ID {sid}\nOutput:\n{}",
+            page.text
         ))
     }
 }
