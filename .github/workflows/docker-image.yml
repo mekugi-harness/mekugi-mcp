@@ -9,7 +9,7 @@ on:
       mekugi_version:
         description: 'Mekugi release tag (e.g. v0.7.0), branch (e.g. main), or commit SHA'
         required: false
-        default: 'v0.7.0'
+        default: 'main'
         type: string
 
 concurrency:
@@ -81,6 +81,22 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
 
+      - name: Resolve mekugi cache key
+        id: mekugi_ref
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MEKUGI_VERSION: ${{ inputs.mekugi_version || 'main' }}
+        run: |
+          set -euo pipefail
+          ref="${MEKUGI_VERSION}"
+          # Resolve moving refs (e.g. main) to their current commit SHA so Docker
+          # buildx cache invalidates when upstream advances while staying cached
+          # for pinned tags/SHAs.
+          sha="$(gh api "repos/mekugi-harness/mekugi/commits/${ref}" --jq '.sha' 2>/dev/null || echo "${ref}")"
+          echo "version=${ref}" >> "$GITHUB_OUTPUT"
+          echo "cache_bust=${sha}" >> "$GITHUB_OUTPUT"
+          echo "Resolved mekugi ref '${ref}' -> cache key '${sha}'"
+
       - name: Build and push by digest
         id: build
         uses: docker/build-push-action@v6
@@ -89,7 +105,8 @@ jobs:
           file: ${{ matrix.image.dockerfile }}
           platforms: ${{ matrix.platform.target }}
           build-args: |
-            MEKUGI_VERSION=${{ inputs.mekugi_version || 'v0.7.0' }}
+            MEKUGI_VERSION=${{ steps.mekugi_ref.outputs.version }}
+            MEKUGI_CACHE_BUST=${{ steps.mekugi_ref.outputs.cache_bust }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.image.name }},push-by-digest=true,name-canonical=true,push=true
           secrets: |
