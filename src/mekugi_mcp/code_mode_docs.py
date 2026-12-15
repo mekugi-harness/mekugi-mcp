@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,11 +15,12 @@ logger = logging.getLogger(__name__)
 DEFAULT_CELL_YIELD_TIME_MS = 10_000
 MAX_CELL_YIELD_TIME_MS = 45_000
 
-NESTED_TOOLS_SECTION = """Nested tools available on `tools`:
-- `await tools.exec_command({ cmd: string, workdir?: string, env?: Record<string, string>, shell?: string, login?: boolean, stdin?: string, tty?: boolean, yield_time_ms?: number, max_output_tokens?: number } | { argv: [string, ...string[]], workdir?: string, env?: Record<string, string>, stdin?: string, tty?: boolean, yield_time_ms?: number, max_output_tokens?: number }): Promise<string>`
+NESTED_TOOL_BULLETS = """- `await tools.exec_command({ cmd: string, workdir?: string, env?: Record<string, string>, shell?: string, login?: boolean, stdin?: string, tty?: boolean, yield_time_ms?: number, max_output_tokens?: number } | { argv: [string, ...string[]], workdir?: string, env?: Record<string, string>, stdin?: string, tty?: boolean, yield_time_ms?: number, max_output_tokens?: number }): Promise<string>`
   (`cmd` and `argv` are mutually exclusive; `argv` spawns directly without a shell, `stdin` writes raw UTF-8 bytes and closes EOF immediately)
 - `await tools.write_stdin({ session_id: number, chars?: string, yield_time_ms?: number, max_output_tokens?: number }): Promise<string>`
 - `await tools.apply_patch(patch: string): Promise<string>` (Codex `*** Begin Patch` ... `*** End Patch` format)"""
+
+NESTED_TOOLS_SECTION = f"Nested tools available on `tools`:\n{NESTED_TOOL_BULLETS}"
 
 SBX_HELPER_SECTION = """Docker Cloud Sandboxes lifecycle helpers available on global `sbx`:
 - `await sbx.list()`: list active/stopped Docker Cloud Sandboxes (returns `{ box_name, name, uid, display_name, status, image, kits, cpus, memory_mib, labels, ports }`).
@@ -53,17 +55,20 @@ WAIT_MCP_ADDENDUM = (
     "- Unread output from exited shell sessions is retained for 10 minutes."
 )
 
-EXEC_TOOL_DESCRIPTION = """Run JavaScript code in Mekugi's V8 code-mode isolate to orchestrate devbox tool calls.
+EXEC_TOOL_DESCRIPTION = (
+    """Run JavaScript code in Mekugi's V8 code-mode isolate to orchestrate devbox tool calls.
 - Pass raw JavaScript in `code` (no Markdown fences). Each call runs as an async module in a fresh V8 isolate without Node, fs, network, or console.
 - Call nested tools on the global `tools` object:
-  - `await tools.exec_command({ cmd: string, workdir?: string, env?: Record<string, string>, shell?: string, login?: boolean, stdin?: string, tty?: boolean, yield_time_ms?: number, max_output_tokens?: number } | { argv: [string, ...string[]], workdir?: string, env?: Record<string, string>, stdin?: string, tty?: boolean, yield_time_ms?: number, max_output_tokens?: number }): Promise<string>`
-    (`cmd` and `argv` are mutually exclusive; `argv` spawns directly without a shell, `stdin` writes raw UTF-8 bytes and closes EOF immediately)
-  - `await tools.write_stdin({ session_id: number, chars?: string, yield_time_ms?: number, max_output_tokens?: number }): Promise<string>`
-  - `await tools.apply_patch(patch: string): Promise<string>` (Codex `*** Begin Patch` ... `*** End Patch` format)
+"""
+    + textwrap.indent(NESTED_TOOL_BULLETS, "  ")
+    + """
 - Optional first-line pragma: `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 10000}`.
 - Global helpers: `text(value)`, `exit()`, `store(key, value)`, `load(key)`, `notify(value)`, `yield_control()`, `setTimeout`, `clearTimeout`, `ALL_TOOLS`.
 - Always print results you want returned with `text(...)`.
-- If the script is still running after `yield_time_ms` (capped at 45000 ms), the response includes a `cell_id`; continue with `wait`.""" + "\n\n" + CODE_MODE_CLIENT_EXAMPLE
+- If the script is still running after `yield_time_ms` (capped at 45000 ms), the response includes a `cell_id`; continue with `wait`."""
+    + "\n\n"
+    + CODE_MODE_CLIENT_EXAMPLE
+)
 
 WAIT_TOOL_DESCRIPTION = """Wait on a running `exec` cell, read its next output page, or terminate it.
 - Pass `cell_id` from a previous `exec` or `wait` response.

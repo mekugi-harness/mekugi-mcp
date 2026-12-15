@@ -171,9 +171,6 @@ async def test_mcp_http_oauth_discovery_protection_and_callback(
 
 
 @pytest.mark.asyncio
-
-
-@pytest.mark.asyncio
 async def test_mcp_refreshes_tool_descriptions_after_devbox_recovers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -259,3 +256,74 @@ def test_code_mode_docs_include_sbx_only_when_enabled():
     assert "sbx.create(" in exec_on
     assert "sbx.pause(" in exec_on
     assert "sbx.delete(" in exec_on
+
+
+@pytest.mark.asyncio
+async def test_code_mode_docs_paths_render_nested_tools_and_sbx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mekugi_mcp.code_mode_docs import (
+        CODE_MODE_CLIENT_EXAMPLE,
+        SBX_HELPER_SECTION,
+        fetch_devbox_tool_descriptions,
+        resolve_mcp_tool_descriptions,
+    )
+
+    monkeypatch.delenv("CODE_MODE_DOCS_PATH", raising=False)
+    docs_payload = {
+        "source_repo": "mekugi-harness/mekugi",
+        "source_ref": "rev-static",
+        "exec_description_template": "Run JS {{ default_exec_yield_time_ms }} {{ image_helper }}",
+        "wait_description_template": "Wait on cell",
+        "image_helper_description": "img",
+    }
+    docs_file = tmp_path / "docs.json"
+    docs_file.write_text(json.dumps(docs_payload), encoding="utf-8")
+
+    class _StubTransport:
+        async def fetch_code_mode_docs(self, _box: object, _timeout_ms: int) -> dict[str, str]:
+            return {**docs_payload, "source_ref": "rev-live"}
+
+    for sbx_enabled in (False, True):
+        fallback_exec, _, fallback_ref = resolve_mcp_tool_descriptions(sbx_enabled=sbx_enabled)
+        assert fallback_ref is None
+
+        static_exec, static_wait, static_ref = resolve_mcp_tool_descriptions(
+            docs_path=str(docs_file),
+            sbx_enabled=sbx_enabled,
+        )
+        assert static_ref == "rev-static"
+        assert "terminate: true" in static_wait
+
+        live = await fetch_devbox_tool_descriptions(
+            cluster_transport=_StubTransport(),
+            sbx_enabled=sbx_enabled,
+        )
+        assert live is not None
+        live_exec, live_wait, live_ref = live
+        assert live_ref == "rev-live"
+        assert live_wait == static_wait
+
+        for desc in (fallback_exec, static_exec, live_exec):
+            assert "tools.exec_command(" in desc
+            assert "tools.write_stdin(" in desc
+            assert "tools.apply_patch(" in desc
+            assert CODE_MODE_CLIENT_EXAMPLE in desc
+            if sbx_enabled:
+                assert SBX_HELPER_SECTION in desc
+            else:
+                assert SBX_HELPER_SECTION not in desc
+
+    mcp = create_mcp_server(
+        devbox_url="http://127.0.0.1:9",
+        use_env_auth=False,
+        docs_path=str(docs_file),
+    )
+    async with Client(mcp) as client:
+        by_name = {t.name: t for t in await client.list_tools()}
+
+    exec_desc = by_name["exec"].description or ""
+    assert "tools.exec_command(" in exec_desc
+    assert "tools.write_stdin(" in exec_desc
+    assert "tools.apply_patch(" in exec_desc
+    assert CODE_MODE_CLIENT_EXAMPLE in exec_desc
