@@ -43,7 +43,7 @@ DOCS_RETRY_BACKOFF_S = 10.0
 
 SERVER_INSTRUCTIONS = """You are connected to one or more persistent Linux devboxes running Mekugi's V8 code-mode runtime (`codex-code-mode-host`).
 Use `list_boxes` to inspect available devboxes, their health, labels, and default selection.
-Use `exec` to run JavaScript that invokes `tools.exec_command`, `tools.write_stdin`, and `tools.apply_patch` inside `/workspace`.
+Use `exec` to run JavaScript that invokes `tools.exec_command`, `tools.write_stdin`, and `tools.apply_patch` in the target box's default working directory (check `list_boxes` for configured `workdir`, or pass `workdir` explicitly).
 Pass optional `box` to `exec` to target a specific machine (omitting `box` routes to the server's default box).
 Always pass values you want returned to `text(...)`. If a script yields with a `cell_id`, poll or terminate it with `wait` (namespaced `<box>:<cell_id>` IDs route automatically)."""
 

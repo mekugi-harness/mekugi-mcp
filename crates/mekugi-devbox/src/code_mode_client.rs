@@ -180,7 +180,7 @@ fn build_nested_tool_definitions() -> Vec<cm_pb::ToolDefinition> {
                 "additionalProperties": {"type": "string"},
                 "description": "Optional environment variable overrides for the spawned process."
             },
-            "workdir": {"type": "string", "description": "Optional working directory (defaults to /workspace)."},
+            "workdir": {"type": "string", "description": "Optional working directory (defaults to the devbox's configured working directory)."},
             "shell": {"type": "string", "description": "Optional shell executable for cmd mode (defaults to /bin/bash)."},
             "login": {"type": "boolean", "description": "Run shell with -l login semantics in cmd mode (default true)."},
             "tty": {"type": "boolean", "description": "Allocate a PTY for interactive sessions (default false)."},

@@ -813,7 +813,7 @@ fn record_to_box_status(
             .platform
             .as_ref()
             .and_then(|p| p.architecture.clone()),
-        workdir: Some("/workspace".into()),
+        workdir: None,
         session_id: None,
         active_cells,
         active_shells,

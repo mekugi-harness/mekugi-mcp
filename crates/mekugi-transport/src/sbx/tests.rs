@@ -451,9 +451,11 @@ async fn test_sbx_lifecycle_monitor_and_exec_stream_delegation() {
     assert_eq!(after_create.len(), 2);
     assert_eq!(after_create[0].name, "alpha");
     assert_eq!(after_create[0].status, "ok");
+    assert_eq!(after_create[0].workdir.as_deref(), Some("/workspace"));
     assert_eq!(after_create[1].name, "dev-sbx");
     assert_eq!(after_create[1].transport, "docker-sandbox");
     assert_eq!(after_create[1].status, "ok");
+    assert_eq!(after_create[1].workdir, None);
     assert_eq!(
         after_create[1].labels.get("sbx.image").map(String::as_str),
         Some("docker.io/yusing/mekugi-dev:latest")
