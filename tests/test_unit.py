@@ -8,7 +8,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from fastmcp import Client
+from fastmcp import Client, FastMCP
 from mekugi_mcp._transport import format_cell_id, parse_cell_route
 
 from mekugi_mcp.auth import build_google_auth_provider, enforce_allowed_email, parse_allowed_emails
@@ -17,7 +17,11 @@ from mekugi_mcp.code_mode_docs import (
     ExtractedCodeModeDocs,
     render_tool_descriptions,
 )
-from mekugi_mcp.schema_sanitizer import FORBIDDEN_SCHEMA_KEYS, sanitize_gemini_schema
+from mekugi_mcp.schema_sanitizer import (
+    FORBIDDEN_SCHEMA_KEYS,
+    GeminiSchemaSanitizerMiddleware,
+    sanitize_gemini_schema,
+)
 from mekugi_mcp.server import create_mcp_server
 
 
@@ -76,6 +80,46 @@ def test_sanitize_gemini_schema_strips_forbidden_keys() -> None:
     assert "exclusiveMinimum" not in cleaned["properties"]["count"]
     assert cleaned["properties"]["opt"]["type"] == "string"
     assert "const" not in cleaned["properties"]["opt"]
+
+
+@pytest.mark.parametrize("keyword", ["patternProperties", "dependentSchemas", "dependencies"])
+def test_sanitize_gemini_schema_only_sanitizes_subschemas_in_named_maps(keyword: str) -> None:
+    schema = {keyword: {"const": {"type": "string", "const": "x"}}}
+
+    assert sanitize_gemini_schema(schema) == {keyword: {"const": {"type": "string"}}}
+
+
+def test_sanitize_gemini_schema_preserves_object_literals() -> None:
+    value = {"const": "x", "maximum": 10**15}
+    schema = {
+        "type": "object",
+        "default": value,
+        "examples": [value],
+        "enum": [value],
+        "dependentRequired": {"const": ["maximum"]},
+    }
+
+    cleaned = sanitize_gemini_schema(schema)
+    assert cleaned["default"] == {"const": "x", "maximum": 10**15}
+    assert cleaned["examples"] == cleaned["enum"] == [value]
+    assert cleaned["dependentRequired"] == {"const": ["maximum"]}
+
+
+@pytest.mark.asyncio
+async def test_list_tools_preserves_parameter_names_matching_schema_keywords() -> None:
+    mcp = FastMCP("test", middleware=[GeminiSchemaSanitizerMiddleware()])
+
+    @mcp.tool()
+    def describe(const: str, definitions: int | None) -> str:
+        return f"{const} {definitions}"
+
+    async with Client(mcp) as client:
+        (tool,) = await client.list_tools()
+
+    schema = tool.input_schema
+    assert set(schema["required"]) == {"const", "definitions"}
+    assert schema["properties"]["const"]["type"] == "string"
+    assert schema["properties"]["definitions"]["type"] == "integer"
 
 
 @pytest.mark.asyncio

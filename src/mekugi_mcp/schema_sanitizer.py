@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from copy import deepcopy
 from typing import Any
 
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
@@ -34,6 +35,15 @@ def sanitize_gemini_schema(schema: Any) -> Any:
     cleaned: dict[str, Any] = {}
     for key, value in schema.items():
         if key in FORBIDDEN_SCHEMA_KEYS:
+            continue
+        if isinstance(value, dict) and key in (
+            "properties", "patternProperties", "dependentSchemas", "dependencies"
+        ):
+            # These maps use property names or patterns as keys.
+            cleaned[key] = {name: sanitize_gemini_schema(item) for name, item in value.items()}
+            continue
+        if key in ("default", "examples", "enum", "dependentRequired"):
+            cleaned[key] = deepcopy(value)
             continue
         if key == "anyOf" and isinstance(value, list):
             non_null = [v for v in value if not (isinstance(v, dict) and v.get("type") == "null")]
