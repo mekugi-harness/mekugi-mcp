@@ -95,7 +95,7 @@ WORKDIR /home/ubuntu
 
 RUN --mount=type=secret,id=GITHUB_TOKEN \
     if [ -s /run/secrets/GITHUB_TOKEN ]; then export GITHUB_TOKEN="$(cat /run/secrets/GITHUB_TOKEN)"; fi \
-    && curl -fsSL "${DOTFILES_SETUP_URL}" | bash -s -- --tools="${DOTFILES_TOOLS}" \
+    && curl -fsSL "${DOTFILES_SETUP_URL}" | RUSTC_WRAPPER="" bash -s -- --tools="${DOTFILES_TOOLS}" \
     && sudo rm -rf /var/lib/apt/lists/*
 
 USER root
