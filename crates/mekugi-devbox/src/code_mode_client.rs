@@ -15,6 +15,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::apply_patch::apply_patch;
+use crate::fs_ops::{FsWriteAssembler, WriteFrameAction, handle_fs_tool_call, is_fs_call};
 use crate::pragma::parse_exec_source;
 use crate::pty_manager::{ExecCommandMode, ExecCommandOptions, ProcessManager};
 
@@ -28,7 +29,8 @@ use cm_pb::code_mode_host_client::CodeModeHostClient as GrpcCodeModeClient;
 pub const DEFAULT_CELL_YIELD_TIME_MS: u32 = 10_000;
 pub const MAX_CELL_YIELD_TIME_MS: u32 = 45_000;
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 10_000;
-const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+// Match codex-code-mode-host MAX_FRAME_BYTES (64 MiB) so unchunked frames up to 64 MiB decode cleanly.
+const MAX_MESSAGE_BYTES: usize = crate::fs_ops::MAX_FRAME_BYTES;
 
 pub type DelegatedToolHandler = Arc<
     dyn Fn(
@@ -359,6 +361,7 @@ pub struct CodeModeHostClient {
     active_cells: Arc<Mutex<HashSet<String>>>,
     inflight_calls: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
     cancelled_invocations: Arc<Mutex<HashSet<String>>>,
+    fs_write_assembler: Arc<Mutex<FsWriteAssembler>>,
     delegated_handlers: Arc<Mutex<HashMap<String, DelegatedToolHandler>>>,
     cell_execution_ids: Arc<Mutex<HashMap<String, String>>>,
     cell_stream_guards: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
@@ -393,6 +396,7 @@ impl CodeModeHostClient {
             active_cells: Arc::new(Mutex::new(HashSet::new())),
             inflight_calls: Arc::new(Mutex::new(HashMap::new())),
             cancelled_invocations: Arc::new(Mutex::new(HashSet::new())),
+            fs_write_assembler: Arc::new(Mutex::new(FsWriteAssembler::default())),
             delegated_handlers: Arc::new(Mutex::new(HashMap::new())),
             cell_execution_ids: Arc::new(Mutex::new(HashMap::new())),
             cell_stream_guards: Arc::new(Mutex::new(HashMap::new())),
@@ -500,6 +504,7 @@ impl CodeModeHostClient {
         let guards_for_session = self.cell_stream_guards.clone();
         let inflight_for_session = self.inflight_calls.clone();
         let cancelled_for_session = self.cancelled_invocations.clone();
+        let fs_asm_for_session = self.fs_write_assembler.clone();
         let channel_for_ack = channel.clone();
         let notify_clone = opened_notify.clone();
         let res_clone = opened_result.clone();
@@ -516,6 +521,7 @@ impl CodeModeHostClient {
                             notify_clone.notify_one();
                         }
                         Some(cm_pb::session_event::Event::ToolCallCancelled(c)) => {
+                            fs_asm_for_session.lock().await.cancel(&c.invocation_id);
                             if let Some(handle) =
                                 inflight_for_session.lock().await.remove(&c.invocation_id)
                             {
@@ -637,16 +643,48 @@ impl CodeModeHostClient {
         let ch_for_tools = channel.clone();
         let inflight_map = self.inflight_calls.clone();
         let cancelled_map = self.cancelled_invocations.clone();
+        let fs_asm_for_sub = self.fs_write_assembler.clone();
         let delegated_map = self.delegated_handlers.clone();
         let state_for_sub = self.state.clone();
         let cells_for_sub = self.active_cells.clone();
         let sub_session_id = session_id.clone();
 
         let subscribe_task = tokio::spawn(async move {
-            while let Ok(Some(call)) = tool_stream.message().await {
+            loop {
+                let call = match tool_stream.message().await {
+                    Ok(Some(call)) => call,
+                    Ok(None) => break,
+                    Err(err) => {
+                        warn!("SubscribeToToolCalls stream error for session {sub_session_id}: {err}");
+                        break;
+                    }
+                };
                 if call.heartbeat.is_some() {
                     continue;
                 }
+                let inv_id_pre = call.invocation_id.clone();
+                if cancelled_map.lock().await.contains(&inv_id_pre) {
+                    fs_asm_for_sub.lock().await.cancel(&inv_id_pre);
+                    if call.write_file_input.is_none() {
+                        cancelled_map.lock().await.remove(&inv_id_pre);
+                    }
+                    continue;
+                }
+                let (call, chunks) = match fs_asm_for_sub.lock().await.process(call) {
+                    WriteFrameAction::Dispatch { call, chunks } => (*call, chunks),
+                    WriteFrameAction::Buffered => continue,
+                    WriteFrameAction::Failed {
+                        session_id,
+                        invocation_id,
+                        message,
+                    } => {
+                        let ch_c = ch_for_tools.clone();
+                        tokio::spawn(async move {
+                            complete_failed(ch_c, session_id, invocation_id, message).await;
+                        });
+                        continue;
+                    }
+                };
                 let inv_id = call.invocation_id.clone();
                 if cancelled_map.lock().await.remove(&inv_id) {
                     continue;
@@ -659,11 +697,16 @@ impl CodeModeHostClient {
                 let inv_id_done = inv_id.clone();
                 let mut guard = inflight_map.lock().await;
                 let handle = tokio::spawn(async move {
-                    handle_nested_tool_call(call, pm_c, wd_c, ch_c, delegated_c).await;
+                    if is_fs_call(&call) {
+                        handle_fs_tool_call(call, chunks, wd_c, ch_c).await;
+                    } else {
+                        handle_nested_tool_call(call, pm_c, wd_c, ch_c, delegated_c).await;
+                    }
                     inflight_c.lock().await.remove(&inv_id_done);
                 });
                 guard.insert(inv_id, handle);
             }
+            fs_asm_for_sub.lock().await.clear();
             warn!("SubscribeToToolCalls stream ended for session {sub_session_id}");
             let mut st = state_for_sub.lock().await;
             if st.session_id.as_deref() == Some(sub_session_id.as_str()) {
@@ -993,6 +1036,7 @@ impl CodeModeHostClient {
             g.abort();
         }
         self.cancelled_invocations.lock().await.clear();
+        self.fs_write_assembler.lock().await.clear();
         let mut st = self.state.lock().await;
         if let Some(h) = st.subscribe_task.take() {
             h.abort();

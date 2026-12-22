@@ -58,15 +58,23 @@ WAIT_MCP_ADDENDUM = (
     "- Unread output from exited shell sessions is retained for 10 minutes."
 )
 
+FS_HELPER_SECTION = """Global `fs` and `utils` helpers (Node.js `fs/promises` semantics, relative to devbox workdir):
+- `await fs.readFile(path, "utf8" | "base64" | { encoding: "utf8" | "base64" })`
+- `await fs.writeFile(path, data, "utf8" | "base64" | { encoding?, flag?: "w" | "wx", mode? }?)`
+- `await fs.rename(oldPath, newPath)`, `await fs.copyFile(src, dest)`, `await fs.rm(path, { recursive?, force? }?)`, `await fs.mkdir(path, { recursive?, mode? }?)`, `await fs.chmod(path, mode)`
+- `await utils.replaceFile(path, transform | oldText, newText, opts?)`, `utils.replaceText(content, oldText, newText, opts?)`, `await utils.updateJson(path, updater)`"""
+
 EXEC_TOOL_DESCRIPTION = (
     """Run JavaScript code in Mekugi's V8 code-mode isolate to orchestrate devbox tool calls.
-- Pass raw JavaScript in `code` (no Markdown fences). Each call runs as an async module in a fresh V8 isolate without Node, fs, network, or console.
+- Pass raw JavaScript in `code` (no Markdown fences). Each call runs as an async module in a fresh V8 isolate without Node, network, or console.
 - Call nested tools on the global `tools` object:
 """
     + textwrap.indent(NESTED_TOOL_BULLETS, "  ")
+    + "\n\n"
+    + FS_HELPER_SECTION
     + """
 - Optional first-line pragma: `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 10000}`.
-- Global helpers: `text(value)`, `exit()`, `store(key, value)`, `load(key)`, `notify(value)`, `yield_control()`, `setTimeout`, `clearTimeout`, `ALL_TOOLS`.
+- Global helpers: `text(value)`, `exit()`, `figure(spec)`, `store(key, value)`, `load(key)`, `notify(value)`, `yield_control()`, `setTimeout`, `clearTimeout`, `ALL_TOOLS`.
 - Always print results you want returned with `text(...)`.
 - If the script is still running after `yield_time_ms` (capped at 45000 ms), the response includes a `cell_id`; continue with `wait`."""
     + "\n\n"
@@ -116,7 +124,10 @@ def render_tool_descriptions(
         )
         .strip()
     )
-    sections = [exec_body, NESTED_TOOLS_SECTION]
+    sections = [exec_body]
+    if "### `fs`" not in exec_body and "fs.readFile(" not in exec_body:
+        sections.append(FS_HELPER_SECTION)
+    sections.append(NESTED_TOOLS_SECTION)
     if sbx_enabled:
         sections.append(SBX_HELPER_SECTION)
     sections.extend((MCP_BRIDGE_NOTES, CODE_MODE_CLIENT_EXAMPLE))

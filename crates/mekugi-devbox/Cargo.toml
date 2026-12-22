@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 async-trait = "0.1"
 axum = "0.8"
+base64 = "0.22"
 codex-utils-pty = { git = "https://github.com/mekugi-harness/mekugi.git", rev = "aabad8eb06e552561663c4514e3f26f6d809be76" }
 mekugi-transport = { path = "../mekugi-transport" }
 prost = "0.14.3"

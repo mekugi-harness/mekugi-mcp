@@ -1,6 +1,7 @@
 mod apply_patch;
 mod code_mode_client;
 mod docs;
+mod fs_ops;
 mod pragma;
 mod pty_manager;
 mod systemd;
