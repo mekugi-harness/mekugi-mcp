@@ -105,6 +105,7 @@ impl DevboxBackend for AppState {
             text: outcome.text,
             more_output: outcome.more_output,
             error_text: outcome.error_text,
+            figures: outcome.figures,
         })
     }
 
@@ -206,6 +207,7 @@ impl DevboxBackend for AppState {
                         text: outcome.text,
                         more_output: outcome.more_output,
                         error_text: outcome.error_text,
+                        figures: outcome.figures,
                     },
                 )),
             }))
@@ -246,6 +248,7 @@ impl DevboxBackend for AppState {
             text: outcome.text,
             more_output: outcome.more_output,
             error_text: outcome.error_text,
+            figures: outcome.figures,
         })
     }
 

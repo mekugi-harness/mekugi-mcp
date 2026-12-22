@@ -283,6 +283,7 @@ impl DevboxBackend for FakeStreamDevbox {
             text: "unary-ok".into(),
             more_output: false,
             error_text: None,
+            figures: vec![],
         })
     }
 
@@ -336,6 +337,7 @@ impl DevboxBackend for FakeStreamDevbox {
                         text,
                         more_output: false,
                         error_text: None,
+                        figures: vec![],
                     },
                 )),
             }))
@@ -351,6 +353,7 @@ impl DevboxBackend for FakeStreamDevbox {
             text: "waited".into(),
             more_output: false,
             error_text: None,
+            figures: vec![],
         })
     }
 

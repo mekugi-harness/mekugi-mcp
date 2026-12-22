@@ -4,7 +4,7 @@ services:
       context: .
       dockerfile: docker/devbox/Dockerfile
       args:
-        MEKUGI_VERSION: ${MEKUGI_VERSION:-v0.7.0}
+        MEKUGI_VERSION: ${MEKUGI_VERSION:-main}
     restart: unless-stopped
     environment:
       DEVBOX_WORKDIR: /workspace
@@ -23,7 +23,7 @@ services:
       context: .
       dockerfile: docker/mcp/Dockerfile
       args:
-        MEKUGI_VERSION: ${MEKUGI_VERSION:-v0.7.0}
+        MEKUGI_VERSION: ${MEKUGI_VERSION:-main}
     restart: unless-stopped
     depends_on:
       devbox:

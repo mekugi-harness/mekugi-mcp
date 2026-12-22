@@ -54,6 +54,7 @@ mod tests {
                     text: format!("slow-done:{}", self.name),
                     more_output: false,
                     error_text: None,
+                    figures: vec![],
                 });
             }
             if req.code.contains("YIELD") {
@@ -64,6 +65,7 @@ mod tests {
 Script running with cell ID cell-77".into(),
                     more_output: false,
                     error_text: None,
+                    figures: vec![],
                 });
             }
             Ok(pb::ExecResponse {
@@ -72,6 +74,7 @@ Script running with cell ID cell-77".into(),
                 text: format!("fast-done:{}", self.name),
                 more_output: false,
                 error_text: None,
+                figures: vec![],
             })
         }
 
@@ -86,6 +89,7 @@ Script running with cell ID cell-77".into(),
                 text: format!("waited:{}:{}", self.name, req.cell_id),
                 more_output: false,
                 error_text: None,
+                figures: vec![],
             })
         }
 

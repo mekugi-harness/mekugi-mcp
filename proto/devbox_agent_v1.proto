@@ -25,6 +25,7 @@ message ExecResponse {
   string text = 3;
   bool more_output = 4;
   optional string error_text = 5;
+  repeated string figures = 6;
 }
 
 message ExecStreamStart {
@@ -73,6 +74,7 @@ message WaitResponse {
   string text = 3;
   bool more_output = 4;
   optional string error_text = 5;
+  repeated string figures = 6;
 }
 
 message GetInfoRequest {}

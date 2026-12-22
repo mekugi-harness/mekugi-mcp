@@ -39,6 +39,7 @@ fn outcome_to_py(py: Python<'_>, out: ExecOutcome) -> PyResult<Py<PyAny>> {
     d.set_item("text", out.text)?;
     d.set_item("more_output", out.more_output)?;
     d.set_item("error_text", out.error_text)?;
+    d.set_item("figures", out.figures)?;
     Ok(d.into_any().unbind())
 }
 

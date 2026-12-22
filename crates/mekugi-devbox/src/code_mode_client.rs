@@ -47,6 +47,8 @@ pub struct FormattedOutcome {
     pub text: String,
     pub more_output: bool,
     pub error_text: Option<String>,
+    #[serde(default)]
+    pub figures: Vec<String>,
 }
 
 pub fn format_execution_outcome(
@@ -54,8 +56,9 @@ pub fn format_execution_outcome(
     missing: bool,
 ) -> FormattedOutcome {
     let mut text_parts = Vec::new();
-    let mut more_output = false;
-    let mut continuation = false;
+    let mut figures = Vec::new();
+    let more_output = false;
+    let continuation = false;
 
     for item in &outcome.content_items {
         match &item.item {
@@ -68,9 +71,8 @@ pub fn format_execution_outcome(
                 let prefix: String = aud.audio_url.chars().take(64).collect();
                 text_parts.push(format!("[audio: {prefix}...]"));
             }
-            Some(cm_pb::content_item::Item::PageBoundary(pb)) => {
-                more_output = more_output || pb.more_output;
-                continuation = continuation || pb.continuation;
+            Some(cm_pb::content_item::Item::Figure(fig)) => {
+                figures.push(fig.json.clone());
             }
             None => {}
         }
@@ -160,6 +162,7 @@ Script completed"),
 "),
         more_output,
         error_text,
+        figures,
     }
 }
 
@@ -215,6 +218,7 @@ fn build_nested_tool_definitions() -> Vec<cm_pb::ToolDefinition> {
             input_schema_json: Some(serde_json::to_vec(&exec_schema).unwrap_or_default()),
             output_schema_json: None,
             pauses_cell_deadline: false,
+            signature: None,
         },
         cm_pb::ToolDefinition {
             name: "write_stdin".into(),
@@ -227,6 +231,7 @@ fn build_nested_tool_definitions() -> Vec<cm_pb::ToolDefinition> {
             input_schema_json: Some(serde_json::to_vec(&write_stdin_schema).unwrap_or_default()),
             output_schema_json: None,
             pauses_cell_deadline: false,
+            signature: None,
         },
         cm_pb::ToolDefinition {
             name: "apply_patch".into(),
@@ -239,6 +244,7 @@ fn build_nested_tool_definitions() -> Vec<cm_pb::ToolDefinition> {
             input_schema_json: None,
             output_schema_json: None,
             pauses_cell_deadline: false,
+            signature: None,
         },
     ]
 }
@@ -477,6 +483,7 @@ impl CodeModeHostClient {
                 max_pending_delegate_calls: None,
                 observation_liveness: false,
                 heartbeat_interval_s: 15,
+                truncated_output_dir: None,
             })
             .await
             .map_err(|e| format!("OpenSession failed: {e}"))?
@@ -751,6 +758,7 @@ impl CodeModeHostClient {
                     input_schema_json: Some(serde_json::to_vec(&schema).unwrap_or_default()),
                     output_schema_json: None,
                     pauses_cell_deadline: false,
+                    signature: None,
                 });
             }
         }
@@ -922,7 +930,6 @@ impl CodeModeHostClient {
                     session_id,
                     cell_id: cell_id.to_owned(),
                     max_output_tokens: Some(u64::from(effective_max_tokens)),
-                    discard_output: false,
                 })
                 .await
         } else {
@@ -1053,7 +1060,7 @@ async fn handle_nested_tool_call(
                             invocation_id: call.invocation_id,
                             outcome: Some(
                                 cm_pb::complete_tool_call_request::Outcome::Succeeded(
-                                    cm_pb::ToolCallSucceeded { output_json },
+                                    cm_pb::ToolCallSucceeded { output_json, result_format: cm_pb::ToolResultFormat::Json as i32 },
                                 ),
                             ),
                         })
@@ -1154,7 +1161,7 @@ async fn handle_nested_tool_call(
                     session_id: call.session_id,
                     invocation_id: call.invocation_id,
                     outcome: Some(cm_pb::complete_tool_call_request::Outcome::Succeeded(
-                        cm_pb::ToolCallSucceeded { output_json },
+                        cm_pb::ToolCallSucceeded { output_json, result_format: cm_pb::ToolResultFormat::Json as i32 },
                     )),
                 })
                 .await;

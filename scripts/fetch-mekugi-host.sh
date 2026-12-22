@@ -12,7 +12,7 @@ set -euo pipefail
 #          from source via Cargo.
 
 MEKUGI_REPO="${MEKUGI_REPO:-mekugi-harness/mekugi}"
-MEKUGI_VERSION="${MEKUGI_VERSION:-v0.7.0}"
+MEKUGI_VERSION="${MEKUGI_VERSION:-main}"
 ARCH="${TARGETARCH:-}"
 BIN_OUT=""
 REV_OUT=""

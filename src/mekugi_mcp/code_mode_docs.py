@@ -37,7 +37,10 @@ MCP_BRIDGE_NOTES = (
     "if still running, continue with `wait` using the returned `cell_id`.\n"
     "- This MCP server returns text-only tool results: use `text(...)` for all output. "
     "`image()`, `audio()`, and `generatedImage()` are returned as truncated text placeholders "
-    "rather than binary media blocks."
+    "rather than binary media blocks.\n"
+    "- Figures emitted via `figure(spec)` are saved automatically by the MCP server. "
+    "To render a saved figure in Mekugi WebUI, include its returned "
+    "`[Figure: <title>](mekugi:figure/<id>)` link on its own line in your reply."
 )
 
 CODE_MODE_CLIENT_EXAMPLE = """For clients already in code mode (calling MCP tools from JavaScript), keep the outer client code separate from the inner Devbox script. For example:
@@ -107,6 +110,10 @@ def render_tool_descriptions(
             "{{ default_exec_yield_time_ms }}", str(default_exec_yield_time_ms)
         )
         .replace("{{ image_helper }}", docs.image_helper_description)
+        .replace(
+            "{{ all_tools }}",
+            "- `ALL_TOOLS`: metadata for the enabled nested tools as `{ name, description }` entries.",
+        )
         .strip()
     )
     sections = [exec_body, NESTED_TOOLS_SECTION]

@@ -7,11 +7,14 @@ Python stays focused on FastMCP tool registration, Google OAuth, and schema sani
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Annotated, Any
 
 import uvicorn
@@ -20,7 +23,7 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool
 from pydantic import Field
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 
 from mekugi_mcp._transport import ClusterTransport
 from mekugi_mcp.auth import (
@@ -37,6 +40,46 @@ from mekugi_mcp.code_mode_docs import (
 from mekugi_mcp.schema_sanitizer import GeminiSchemaSanitizerMiddleware
 
 logger = logging.getLogger(__name__)
+
+_FIGURE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+
+
+def _default_figure_dir() -> Path:
+    configured = os.environ.get("MEKUGI_FIGURE_DIR", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return Path.home() / ".local" / "state" / "mekugi-mcp" / "figures"
+
+
+def _store_figures(figures: Sequence[str], figure_dir: Path) -> str:
+    if not figures:
+        return ""
+    figure_dir.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    for raw in figures:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+        figure_id = f"fig_{digest}"
+        target = figure_dir / f"{figure_id}.json"
+        if not target.exists():
+            tmp = figure_dir / f".{figure_id}.{os.getpid()}.tmp"
+            tmp.write_text(raw, encoding="utf-8")
+            tmp.replace(target)
+        title = "Figure"
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and isinstance(parsed.get("title"), str):
+                candidate = parsed["title"].strip()
+                if candidate:
+                    title = candidate
+        except Exception:
+            pass
+        lines.append(
+            f"Figure saved. Embed it in your reply on its own line as "
+            f"[Figure: {title}](mekugi:figure/{figure_id})."
+        )
+    return "\n".join(lines)
 
 DOCS_REFRESH_TTL_S = 30.0
 DOCS_RETRY_BACKOFF_S = 10.0
@@ -258,6 +301,22 @@ def create_mcp_server(
             logger.warning("Health probe failed: %s", exc)
             return JSONResponse({"status": "degraded"}, status_code=503)
 
+    figure_dir = _default_figure_dir()
+
+    @mcp.custom_route("/figures/{figure_id}", methods=["GET"])
+    async def get_figure(request: Request) -> Response:
+        figure_id = str(request.path_params.get("figure_id", ""))
+        if not _FIGURE_ID_RE.match(figure_id):
+            return JSONResponse({"error": "Invalid figure id"}, status_code=400)
+        path = figure_dir / f"{figure_id}.json"
+        if not path.is_file():
+            return JSONResponse({"error": "Figure not found"}, status_code=404)
+        return Response(
+            content=path.read_text(encoding="utf-8"),
+            media_type="application/json",
+            headers={"Cache-Control": "private, max-age=60"},
+        )
+
     @mcp.tool(
         name="exec",
         description=exec_description,
@@ -309,7 +368,9 @@ def create_mcp_server(
             yield_time_ms=clamped_yield,
             max_output_tokens=int(max_output_tokens),
         )
-        return str(data["text"])
+        out_text = str(data["text"])
+        fig_note = _store_figures(data.get("figures") or (), figure_dir)
+        return f"{out_text}\n{fig_note}" if fig_note else out_text
 
     @mcp.tool(
         name="wait",
@@ -367,7 +428,9 @@ def create_mcp_server(
             max_output_tokens=int(max_output_tokens),
             terminate=bool(terminate),
         )
-        return str(data["text"])
+        out_text = str(data["text"])
+        fig_note = _store_figures(data.get("figures") or (), figure_dir)
+        return f"{out_text}\n{fig_note}" if fig_note else out_text
 
     @mcp.tool(
         name="list_boxes",

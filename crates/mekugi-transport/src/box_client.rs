@@ -53,6 +53,8 @@ pub struct ExecOutcome {
     pub text: String,
     pub more_output: bool,
     pub error_text: Option<String>,
+    #[serde(default)]
+    pub figures: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,6 +275,8 @@ struct HttpExecResponse {
     #[serde(default)]
     error_text: Option<String>,
     #[serde(default)]
+    figures: Vec<String>,
+    #[serde(default)]
     error: Option<String>,
 }
 
@@ -361,6 +365,7 @@ impl BoxNode {
                     text: body.text,
                     more_output: body.more_output,
                     error_text: body.error_text,
+                    figures: body.figures,
                 })
             }
             BoxTransport::Http(http) => {
@@ -416,6 +421,7 @@ impl BoxNode {
                     text: parsed.text,
                     more_output: parsed.more_output,
                     error_text: parsed.error_text,
+                    figures: parsed.figures,
                 })
             }
         }
@@ -455,6 +461,7 @@ impl BoxNode {
                     text: body.text,
                     more_output: body.more_output,
                     error_text: body.error_text,
+                    figures: body.figures,
                 })
             }
             BoxTransport::Http(http) => {
@@ -511,6 +518,7 @@ impl BoxNode {
                     text: parsed.text,
                     more_output: parsed.more_output,
                     error_text: parsed.error_text,
+                    figures: parsed.figures,
                 })
             }
         }
@@ -849,6 +857,7 @@ impl BoxNode {
                         text: body.text,
                         more_output: body.more_output,
                         error_text: body.error_text,
+                        figures: body.figures,
                     };
                     if outcome.status == "running" {
                         // Keep servicing delegated tool calls for this yielded cell until

@@ -19,6 +19,9 @@ service CodeModeHost {
   rpc OpenSession(OpenSessionRequest) returns (stream SessionEvent);
   rpc CloseSession(CloseSessionRequest) returns (CloseSessionResponse);
 
+  // Freeze committed stored values for a preview on an existing session lease.
+  rpc GetStoredValuesSnapshot(GetStoredValuesSnapshotRequest) returns (StoredValuesSnapshot);
+
   // Each subscription owns an independent stream of matching invocations. An
   // empty tool_names filter matches every tool. Each invocation is routed to
   // exactly one matching subscription, even when filters overlap.
@@ -47,6 +50,35 @@ service CodeModeHost {
   rpc Terminate(TerminateRequest) returns (WaitResponse);
 }
 
+// The isolated worker serves only this RPC. The first request contains source,
+// then exactly one reply per filesystem operation. Dropping the stream stops
+// replay without allocating a session, cell or delegate.
+service CodeModePreview {
+  rpc Preview(stream PreviewRequest) returns (stream PreviewOperation);
+}
+
+message PreviewRequest {
+  oneof input {
+    string source = 1;
+    bytes fs_reply_json = 2;
+  }
+  // Present only on the first (source) frame. Absent is not an empty store.
+  StoredValuesSnapshot stored_values = 3;
+}
+
+message GetStoredValuesSnapshotRequest {
+  string session_id = 1;
+}
+
+message StoredValuesSnapshot {
+  uint64 revision = 1;
+  bytes values_json = 2;
+}
+
+message PreviewOperation {
+  bytes fs_op_json = 1;
+}
+
 message GetProcessMetricsRequest {}
 
 message GetProcessMetricsResponse {
@@ -68,6 +100,8 @@ message OpenSessionRequest {
   bool observation_liveness = 4;
   // Seconds of stream inactivity before a heartbeat. Zero disables heartbeats.
   uint32 heartbeat_interval_s = 5;
+  // Optional directory where truncated output portions are written.
+  optional string truncated_output_dir = 6;
 }
 
 enum OutputTruncation {
@@ -90,6 +124,7 @@ message SessionEvent {
     CellClosed cell_closed = 5;
     ObservationLiveness observation_liveness = 6;
     StreamHeartbeat heartbeat = 7;
+    FsCompleted fs_completed = 8;
   }
 }
 
@@ -107,6 +142,8 @@ message SessionOpened {
   optional OutputTruncation output_truncation = 2;
   // Clients may send ExecuteRequest.catalog_revision when advertised.
   bool supports_catalog_revision = 3;
+  // Whether the host exposes a separate signature on ALL_TOOLS entries.
+  bool supports_tool_catalog_signature = 4;
 }
 
 message CloseSessionRequest {
@@ -147,6 +184,20 @@ message ToolCall {
 
   // A heartbeat carries only the session ID and must not be handled as a tool call.
   optional StreamHeartbeat heartbeat = 11;
+
+  // Only oversized fs.writeFile inputs use this framing. The invocation header
+  // carries its JSON size instead of input_json. Following frames carry only
+  // the two routing IDs and a chunk, on the same subscribed stream.
+  oneof write_file_input {
+    uint64 json_size = 12;
+    FsDataChunk chunk = 13;
+  }
+}
+
+message FsDataChunk {
+  uint64 offset = 1;
+  uint64 total = 2;
+  bytes data = 3;
 }
 
 message CompleteToolCallRequest {
@@ -156,11 +207,21 @@ message CompleteToolCallRequest {
   oneof outcome {
     ToolCallSucceeded succeeded = 3;
     ToolCallFailed failed = 4;
+    // Only oversized fs.readFile results. Acknowledge each chunk, but resolve
+    // the invocation only when its complete JSON has been validated.
+    FsDataChunk read_file_result_chunk = 5;
   }
 }
 
 message ToolCallSucceeded {
   bytes output_json = 1;
+  ToolResultFormat result_format = 2;
+}
+
+enum ToolResultFormat {
+  // The default preserves the full JSON value when the format is omitted or unknown.
+  TOOL_RESULT_FORMAT_JSON = 0;
+  TOOL_RESULT_FORMAT_MCP_CALL_TOOL_RESULT = 1;
 }
 
 message ToolCallFailed {
@@ -194,6 +255,13 @@ message AcknowledgeNotificationRequest {
 }
 
 message AcknowledgeNotificationResponse {}
+
+// Emitted once completion wins against termination, before CellClosed.
+message FsCompleted {
+  string execution_id = 1;
+  string cell_id = 2;
+  bool commit = 3;
+}
 
 message CellClosed {
   string execution_id = 1;
@@ -268,7 +336,6 @@ message TerminateRequest {
   string cell_id = 2;
   // The terminating observation has its own output budget.
   optional uint64 max_output_tokens = 3;
-  bool discard_output = 4;
 }
 
 message ExecutionOutcome {
@@ -281,11 +348,26 @@ message ExecutionOutcome {
   // Always supplied by the host; zero is a valid measurement.
   uint64 code_mode_host_duration_ns = 6;
 
+  optional FigureUsage figure_usage = 7;
+
   oneof outcome {
     ExecutionYielded yielded = 3;
     ExecutionTerminated terminated = 4;
     ExecutionCompleted completed = 5;
   }
+}
+
+message FigureUsage {
+  uint64 help_index = 1;
+  uint64 help_by_type = 2;
+  uint64 help_unknown = 3;
+  uint64 valid = 4;
+  uint64 rejected = 5;
+  uint64 retained = 6;
+  uint64 omitted = 7;
+  uint64 receipts_omitted = 8;
+  reserved 9, 10;
+  uint64 reports = 11;
 }
 
 message ExecutionYielded {}
@@ -304,6 +386,7 @@ message ToolDefinition {
   optional bytes input_schema_json = 5;
   optional bytes output_schema_json = 6;
   bool pauses_cell_deadline = 7;
+  optional string signature = 8;
 }
 
 message ToolName {
@@ -322,14 +405,8 @@ message ContentItem {
     TextContent text = 1;
     ImageContent image = 2;
     AudioContent audio = 3;
-    PageBoundary page_boundary = 4;
+    FigureContent figure = 4;
   }
-}
-
-// Private output-page metadata; it is not a JavaScript output item.
-message PageBoundary {
-  bool more_output = 1;
-  bool continuation = 2;
 }
 
 message TextContent {
@@ -343,6 +420,10 @@ message ImageContent {
 
 message AudioContent {
   string audio_url = 1;
+}
+
+message FigureContent {
+  string json = 1;
 }
 
 enum ImageDetail {
