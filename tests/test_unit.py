@@ -453,3 +453,50 @@ async def test_async_user_tools_validate_and_return_ids() -> None:
 
         with pytest.raises(Exception):
             await client.call_tool("send_message_to_user_async", {"message": "   "})
+
+
+@pytest.mark.asyncio
+async def test_processes_endpoints_track_yielded_cells_and_stop() -> None:
+    from starlette.testclient import TestClient
+
+    class FakeTransport:
+        default_box = "arch-dev"
+        terminated: list[tuple[str, str | None, bool]] = []
+
+        async def exec(self, code: str, *, box_name=None, yield_time_ms=10_000, max_output_tokens=10_000):
+            return {"text": "Script running with cell ID arch-dev:cell-42.", "figures": []}
+
+        async def wait(self, cell_id: str, *, box_name=None, yield_time_ms=10_000, max_output_tokens=10_000, terminate=False):
+            self.terminated.append((cell_id, box_name, terminate))
+            return {"text": "Terminated.", "figures": []}
+
+        async def list_boxes(self, *, probe_timeout_ms=2_000):
+            return []
+
+        async def health_all(self, *, probe_timeout_ms=2_000):
+            return {"status": "ok", "default_box": "arch-dev", "boxes": []}
+
+    fake = FakeTransport()
+    mcp = create_mcp_server(cluster_transport=fake, use_env_auth=False)
+    app = mcp.http_app(path="/mcp")
+    async with Client(mcp) as client:
+        res = await client.call_tool("exec", {"code": "await tools.exec_command({ cmd: 'sleep 30' });"})
+        assert "arch-dev:cell-42" in res.content[0].text
+
+    http = TestClient(app)
+    listed = http.get("/processes")
+    assert listed.status_code == 200
+    procs = listed.json()["processes"]
+    assert len(procs) == 1
+    assert procs[0]["mcpSessionId"] == "arch-dev"
+    assert procs[0]["processId"] == "arch-dev:cell-42"
+    assert "sleep 30" in procs[0]["command"]
+
+    stopped = http.post("/processes/arch-dev/arch-dev:cell-42/stop")
+    assert stopped.status_code == 200
+    assert stopped.json() == {"ok": True}
+    assert fake.terminated == [("arch-dev:cell-42", None, True)]
+
+    after = http.get("/processes")
+    assert after.status_code == 200
+    assert after.json()["processes"] == []

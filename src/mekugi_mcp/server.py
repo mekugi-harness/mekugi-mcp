@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import uuid
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -43,6 +44,7 @@ from mekugi_mcp.schema_sanitizer import GeminiSchemaSanitizerMiddleware
 logger = logging.getLogger(__name__)
 
 _FIGURE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+_YIELDED_CELL_RE = re.compile(r"Script running with cell ID\s+([^\s.,;]+)")
 
 
 def _default_figure_dir() -> Path:
@@ -305,6 +307,63 @@ def create_mcp_server(
             return JSONResponse({"status": "degraded"}, status_code=503)
 
     figure_dir = _default_figure_dir()
+    active_processes: dict[str, dict[str, str]] = {}
+
+    def _summarize_command(code: str) -> str:
+        for line in code.splitlines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith("//"):
+                return stripped[:120]
+        return "code_mode.exec"
+
+    def _extract_yielded_cell_id(output: str) -> str | None:
+        m = _YIELDED_CELL_RE.search(output)
+        return m.group(1) if m else None
+
+    @mcp.custom_route("/processes", methods=["GET"])
+    async def list_processes(_request: Request) -> JSONResponse:
+        return JSONResponse(
+            {
+                "processes": [
+                    {
+                        "mcpSessionId": p["mcpSessionId"],
+                        "acpSessionId": p.get("acpSessionId", ""),
+                        "processId": p["processId"],
+                        "command": p["command"],
+                        "workdir": p.get("workdir", ""),
+                    }
+                    for p in active_processes.values()
+                ]
+            }
+        )
+
+    @mcp.custom_route("/processes/{mcp_session_id}/{process_id}/stop", methods=["POST"])
+    async def stop_process(request: Request) -> JSONResponse:
+        mcp_session_id = str(request.path_params.get("mcp_session_id", ""))
+        process_id = str(request.path_params.get("process_id", ""))
+        target_key = None
+        target = None
+        for key, proc in list(active_processes.items()):
+            if proc["mcpSessionId"] == mcp_session_id and proc["processId"] == process_id:
+                target_key = key
+                target = proc
+                break
+        if target is None or target_key is None:
+            return JSONResponse({"error": "Process not found"}, status_code=404)
+        active_processes.pop(target_key, None)
+        cell_id = target.get("cellId")
+        if cell_id:
+            try:
+                await transport.wait(
+                    cell_id,
+                    box_name=target.get("box") or None,
+                    yield_time_ms=2_000,
+                    max_output_tokens=1_000,
+                    terminate=True,
+                )
+            except Exception as exc:
+                logger.warning("Failed to terminate cell %s: %s", cell_id, exc)
+        return JSONResponse({"ok": True})
 
     @mcp.custom_route("/figures/{figure_id}", methods=["GET"])
     async def get_figure(request: Request) -> Response:
@@ -365,13 +424,40 @@ def create_mcp_server(
             allow_all_users=allow_all_users,
         )
         clamped_yield = max(0, min(int(yield_time_ms), MAX_CELL_YIELD_TIME_MS))
-        data = await transport.exec(
-            code,
-            box_name=box,
-            yield_time_ms=clamped_yield,
-            max_output_tokens=int(max_output_tokens),
-        )
+        box_label = (box or getattr(transport, "default_box", "") or "default").strip() or "default"
+        temp_id = f"exec-{uuid.uuid4().hex[:10]}"
+        cmd_summary = _summarize_command(code)
+        active_processes[temp_id] = {
+            "mcpSessionId": box_label,
+            "acpSessionId": "",
+            "processId": temp_id,
+            "command": cmd_summary,
+            "workdir": "",
+            "box": box or "",
+            "cellId": "",
+        }
+        try:
+            data = await transport.exec(
+                code,
+                box_name=box,
+                yield_time_ms=clamped_yield,
+                max_output_tokens=int(max_output_tokens),
+            )
+        finally:
+            active_processes.pop(temp_id, None)
         out_text = str(data["text"])
+        yielded_id = _extract_yielded_cell_id(out_text)
+        if yielded_id:
+            safe_proc_id = yielded_id.replace("/", "_")
+            active_processes[yielded_id] = {
+                "mcpSessionId": box_label,
+                "acpSessionId": "",
+                "processId": safe_proc_id,
+                "command": cmd_summary,
+                "workdir": "",
+                "box": box or "",
+                "cellId": yielded_id,
+            }
         fig_note = _store_figures(data.get("figures") or (), figure_dir)
         return f"{out_text}\n{fig_note}" if fig_note else out_text
 
@@ -432,6 +518,8 @@ def create_mcp_server(
             terminate=bool(terminate),
         )
         out_text = str(data["text"])
+        if terminate or not _extract_yielded_cell_id(out_text):
+            active_processes.pop(cell_id, None)
         fig_note = _store_figures(data.get("figures") or (), figure_dir)
         return f"{out_text}\n{fig_note}" if fig_note else out_text
 
