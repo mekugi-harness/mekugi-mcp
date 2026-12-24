@@ -15,9 +15,11 @@ logger = logging.getLogger(__name__)
 DEFAULT_CELL_YIELD_TIME_MS = 10_000
 MAX_CELL_YIELD_TIME_MS = 45_000
 
-NESTED_TOOL_BULLETS = """- `await tools.exec_command({ cmd: string, workdir?: string, env?: Record<string, string>, shell?: string, login?: boolean, stdin?: string, tty?: boolean, yield_time_ms?: number, max_output_tokens?: number } | { argv: [string, ...string[]], workdir?: string, env?: Record<string, string>, stdin?: string, tty?: boolean, yield_time_ms?: number, max_output_tokens?: number }): Promise<string>`
+NESTED_TOOL_BULLETS = """- `await tools.exec_command({ cmd: string, workdir?: string, env?: Record<string, string>, shell?: string, login?: boolean, stdin?: string, tty?: boolean, background?: boolean, timeout_ms?: number, yield_time_ms?: number, max_output_tokens?: number } | { argv: [string, ...string[]], workdir?: string, env?: Record<string, string>, stdin?: string, tty?: boolean, yield_time_ms?: number, max_output_tokens?: number }): Promise<string>`
   (`cmd` and `argv` are mutually exclusive; `argv` spawns directly without a shell, `stdin` writes raw UTF-8 bytes and closes EOF immediately)
+- `await tools.wait_command({ session_ids: number[], wait_mode?: "any" | "all", max_output_tokens?: number }): Promise<string>`
 - `await tools.write_stdin({ session_id: number, chars?: string, yield_time_ms?: number, max_output_tokens?: number }): Promise<string>`
+- `await tools.view_image({ path: string }): Promise<{ image_url: string }>`
 - `await tools.apply_patch(patch: string): Promise<string>` (Codex `*** Begin Patch` ... `*** End Patch` format)"""
 
 NESTED_TOOLS_SECTION = f"Nested tools available on `tools`:\n{NESTED_TOOL_BULLETS}"
@@ -58,6 +60,16 @@ WAIT_MCP_ADDENDUM = (
     "- Unread output from exited shell sessions is retained for 10 minutes."
 )
 
+SHELL_HELPERS_SECTION = """Session shell helpers on `PATH` (ordinary pipes work; options are per-command; run `<cmd> --help` for usage):
+- `mfinspect [--json] PATH ...`: outline source as `START-END KIND NAME` before reading ranges (per-file output/errors).
+- `mcat [--number] [-n N] [--tail] PATH [START:END ...] ...`: read UTF-8 files or inclusive line ranges (e.g. `mcat src/main.rs 100:150`; batch up to 16; `-n N` caps rows; `--tail` reads last N, default 10).
+- `msymbol [--workspace ROOT] (def|refs) PATH [LINE] SYMBOL [N] ...`: resolve defs/refs (`LINE` for locals/ambiguous, `N` for occurrence; batchable; Rust analysis is offline and may be incomplete).
+- `mrun (-n N|--max-tokens N) [--head|--tail] [--] CMD [ARG...]`: keep a bounded foreground window (default tail; discarded output is unrecoverable; use native waits for background/interactive)."""
+
+ASYNC_USER_SECTION = """Async user communication:
+- `request_user_input_async({ questions: [{ question, header?, options?: [{ label, description?, preview?, preview_figure?, recommended? }] }] })`: ask structured questions without blocking the turn (returns `{"ids":[...]}`; replies arrive in `<question_answers>[...]</question_answers>`).
+- `send_message_to_user_async({ message })`: send a concise non-blocking update, blocker, or mid-turn answer (never questions or final answers)."""
+
 FS_HELPER_SECTION = """Global `fs` and `utils` helpers (Node.js `fs/promises` semantics, relative to devbox workdir):
 - `await fs.readFile(path, "utf8" | "base64" | { encoding: "utf8" | "base64" })`
 - `await fs.writeFile(path, data, "utf8" | "base64" | { encoding?, flag?: "w" | "wx", mode? }?)`
@@ -72,17 +84,22 @@ EXEC_TOOL_DESCRIPTION = (
     + textwrap.indent(NESTED_TOOL_BULLETS, "  ")
     + "\n\n"
     + FS_HELPER_SECTION
+    + "\n\n"
+    + SHELL_HELPERS_SECTION
+    + "\n\n"
+    + ASYNC_USER_SECTION
     + """
 - Optional first-line pragma: `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 10000}`.
-- Global helpers: `text(value)`, `exit()`, `figure(spec)`, `store(key, value)`, `load(key)`, `notify(value)`, `yield_control()`, `setTimeout`, `clearTimeout`, `ALL_TOOLS`.
+- Global helpers: `text(value)`, `image(dataUrlOrItem)`, `exit()`, `figure(spec)`, `store(key, value)`, `load(key)`, `notify(value)`, `yield_control()`, `setTimeout`, `clearTimeout`, `ALL_TOOLS`.
+- `figure(spec)`: diagrams, charts, timelines, tables, cards, status, PRs, reports. Prefer over Mermaid/ASCII/Markdown; call `text(figure.help())` first. When it prints `[Figure: <title>](mekugi:figure/<id>)`, include that link on its own line in your reply.
 - Always print results you want returned with `text(...)`.
-- If the script is still running after `yield_time_ms` (capped at 45000 ms), the response includes a `cell_id`; continue with `wait`."""
+- If the script is still running after `yield_time_ms` (capped at 45000 ms), the response includes a `cell_id`; continue with `wait` (pass `cell_id` as a string, e.g. `"25"`)."""
     + "\n\n"
     + CODE_MODE_CLIENT_EXAMPLE
 )
 
 WAIT_TOOL_DESCRIPTION = """Wait on a running `exec` cell, read its next output page, or terminate it.
-- Pass `cell_id` from a previous `exec` or `wait` response.
+- Pass `cell_id` as a string (e.g. `"25"`, not `25`) from a previous `exec` or `wait` response.
 - Set `terminate: true` to stop the running cell.
 - For a running shell `session_id` inside a completed cell, poll `tools.write_stdin` inside `exec` instead (unread output after process exit is retained for 10 minutes)."""
 
@@ -128,6 +145,8 @@ def render_tool_descriptions(
     if "### `fs`" not in exec_body and "fs.readFile(" not in exec_body:
         sections.append(FS_HELPER_SECTION)
     sections.append(NESTED_TOOLS_SECTION)
+    sections.append(SHELL_HELPERS_SECTION)
+    sections.append(ASYNC_USER_SECTION)
     if sbx_enabled:
         sections.append(SBX_HELPER_SECTION)
     sections.extend((MCP_BRIDGE_NOTES, CODE_MODE_CLIENT_EXAMPLE))

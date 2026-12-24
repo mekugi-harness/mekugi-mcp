@@ -8,6 +8,7 @@ Python stays focused on FastMCP tool registration, Google OAuth, and schema sani
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -86,9 +87,11 @@ DOCS_RETRY_BACKOFF_S = 10.0
 
 SERVER_INSTRUCTIONS = """You are connected to one or more persistent Linux devboxes running Mekugi's V8 code-mode runtime (`codex-code-mode-host`).
 Use `list_boxes` to inspect available devboxes, their health, labels, and default selection.
-Use `exec` to run JavaScript that invokes `tools.exec_command`, `tools.write_stdin`, and `tools.apply_patch` in the target box's default working directory (check `list_boxes` for configured `workdir`, or pass `workdir` explicitly).
+Use `exec` to run JavaScript that uses global `fs`/`utils`, `figure(spec)`, and nested `tools` (`exec_command`, `wait_command`, `write_stdin`, `view_image`, `apply_patch`) in the target box's default working directory (check `list_boxes` for configured `workdir`, or pass `workdir` explicitly).
 Pass optional `box` to `exec` to target a specific machine (omitting `box` routes to the server's default box).
-Always pass values you want returned to `text(...)`. If a script yields with a `cell_id`, poll or terminate it with `wait` (namespaced `<box>:<cell_id>` IDs route automatically)."""
+Always pass values you want returned to `text(...)`. When `figure(spec)` prints `[Figure: <title>](mekugi:figure/<id>)`, include that link on its own line in your reply.
+If a script yields with a `cell_id`, poll or terminate it with `wait` (`cell_id` must be a string; namespaced `<box>:<cell_id>` IDs route automatically).
+Use `request_user_input_async` for non-blocking structured questions and `send_message_to_user_async` for concise mid-turn updates or blockers (never questions or final answers)."""
 
 LIST_BOXES_DESCRIPTION = (
     "List all configured devbox machines with their transport, default flag, live reachability/latency, "
@@ -454,6 +457,112 @@ def create_mcp_server(
             "boxes": boxes,
         }
         return json.dumps(payload, indent=2)
+
+    question_counter = itertools.count(1)
+
+    @mcp.tool(
+        name="request_user_input_async",
+        description=(
+            "Ask the user one or more structured questions without blocking the turn. "
+            "Returns session-unique question IDs; replies arrive in <question_answers>[...]</question_answers>."
+        ),
+        annotations=tool_annotations,
+        output_schema=None,
+    )
+    async def request_user_input_async_tool(
+        questions: Annotated[
+            list[dict[str, Any]],
+            Field(
+                description="One or more questions: { question, header?, options?: [{ label, description?, preview?, preview_figure?, recommended? }] }.",
+                min_length=1,
+            ),
+        ],
+    ) -> str:
+        enforce_allowed_email(
+            resolved_emails,
+            auth_enabled=auth_enabled,
+            allow_all_users=allow_all_users,
+        )
+        if not isinstance(questions, list) or not questions:
+            raise ValueError("request_user_input_async requires a non-empty questions list")
+        ids: list[str] = []
+        preview_figures: dict[str, str] = {}
+        for idx, q in enumerate(questions):
+            if not isinstance(q, dict):
+                raise ValueError(f"questions[{idx}] must be an object")
+            q_text = q.get("question")
+            if not isinstance(q_text, str) or not q_text.strip():
+                raise ValueError(f"questions[{idx}].question must be a non-empty string")
+            header = q.get("header")
+            if header is not None and not isinstance(header, str):
+                raise ValueError(f"questions[{idx}].header must be a string")
+            options = q.get("options")
+            qid = f"q{next(question_counter)}"
+            if options is not None:
+                if not isinstance(options, list) or not options:
+                    raise ValueError(f"questions[{idx}].options must be a non-empty list")
+                recommended_count = 0
+                for opt_idx, opt in enumerate(options):
+                    if not isinstance(opt, dict):
+                        raise ValueError(f"questions[{idx}].options[{opt_idx}] must be an object")
+                    label = opt.get("label")
+                    if not isinstance(label, str) or not label.strip():
+                        raise ValueError(
+                            f"questions[{idx}].options[{opt_idx}].label must be a non-empty string"
+                        )
+                    has_preview = opt.get("preview") is not None
+                    has_preview_fig = opt.get("preview_figure") is not None
+                    if has_preview and has_preview_fig:
+                        raise ValueError(
+                            f"questions[{idx}].options[{opt_idx}] cannot set both preview and preview_figure"
+                        )
+                    if has_preview_fig:
+                        fig_val = opt["preview_figure"]
+                        if not isinstance(fig_val, dict):
+                            raise ValueError(
+                                f"questions[{idx}].options[{opt_idx}].preview_figure must be an object"
+                            )
+                        if fig_val.get("type") == "report":
+                            raise ValueError(
+                                f"questions[{idx}].options[{opt_idx}].preview_figure must be a leaf figure (no report)"
+                            )
+                        preview_figures[f"{qid}:{opt_idx}"] = json.dumps(fig_val)
+                    if opt.get("recommended") is True:
+                        recommended_count += 1
+                if recommended_count > 1:
+                    raise ValueError(
+                        f"questions[{idx}] may mark at most one option as recommended"
+                    )
+            ids.append(qid)
+        payload: dict[str, Any] = {"ids": ids}
+        if preview_figures:
+            payload["preview_figures"] = preview_figures
+        return json.dumps(payload)
+
+    @mcp.tool(
+        name="send_message_to_user_async",
+        description=(
+            "Send a concise update, critical blocker, direction-changing finding, or brief answer "
+            "to a mid-turn user question or status request without ending the turn. "
+            "Do not send questions (use request_user_input_async) or final answers here."
+        ),
+        annotations=tool_annotations,
+        output_schema=None,
+    )
+    async def send_message_to_user_async_tool(
+        message: Annotated[
+            str,
+            Field(description="The concise update, blocker, or answer to send to the user."),
+        ],
+    ) -> str:
+        enforce_allowed_email(
+            resolved_emails,
+            auth_enabled=auth_enabled,
+            allow_all_users=allow_all_users,
+        )
+        if not isinstance(message, str) or not message.strip():
+            raise ValueError("send_message_to_user_async requires a non-empty message")
+        return json.dumps({"accepted": True})
 
     return mcp
 

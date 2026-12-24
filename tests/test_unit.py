@@ -129,7 +129,7 @@ async def test_mcp_list_tools_gemini_safe_and_no_gate() -> None:
         tools = await client.list_tools()
 
     names = {t.name for t in tools}
-    assert names == {"exec", "wait", "list_boxes"}
+    assert names == {"exec", "wait", "list_boxes", "request_user_input_async", "send_message_to_user_async"}
     by_name = {t.name: t for t in tools}
     assert "box" in by_name["exec"].input_schema["properties"]
     assert by_name["exec"].input_schema["properties"]["box"]["type"] == "string"
@@ -371,3 +371,85 @@ async def test_code_mode_docs_paths_render_nested_tools_and_sbx(
     assert "tools.write_stdin(" in exec_desc
     assert "tools.apply_patch(" in exec_desc
     assert CODE_MODE_CLIENT_EXAMPLE in exec_desc
+
+
+def test_exec_tool_docs_match_mekugi_code_mode_contract() -> None:
+    for desc in (
+        EXEC_TOOL_DESCRIPTION,
+        render_tool_descriptions(
+            ExtractedCodeModeDocs(
+                source_repo="mekugi-harness/mekugi",
+                source_ref="test-ref",
+                exec_description_template="Run JS {{ default_exec_yield_time_ms }} {{ image_helper }}",
+                wait_description_template="Wait on cell",
+                image_helper_description="img",
+            )
+        )[0],
+    ):
+        for token in (
+            "tools.wait_command(",
+            "tools.view_image(",
+            "mfinspect",
+            "mcat",
+            "msymbol",
+            "mrun",
+            "request_user_input_async",
+            "send_message_to_user_async",
+            "mekugi:figure/",
+        ):
+            assert token in desc
+
+
+@pytest.mark.asyncio
+async def test_async_user_tools_validate_and_return_ids() -> None:
+    mcp = create_mcp_server(devbox_url="grpc://127.0.0.1:50052", use_env_auth=False)
+    async with Client(mcp) as client:
+        tools = {t.name for t in await client.list_tools()}
+        assert "request_user_input_async" in tools
+        assert "send_message_to_user_async" in tools
+
+        res1 = await client.call_tool(
+            "request_user_input_async",
+            {
+                "questions": [
+                    {
+                        "question": "Which option?",
+                        "header": "Choice",
+                        "options": [
+                            {"label": "A", "recommended": True, "preview_figure": {"type": "table", "title": "A", "columns": ["k"], "rows": [["1"]]}},
+                            {"label": "B", "preview": "Plain preview"},
+                        ],
+                    }
+                ]
+            },
+        )
+        payload1 = json.loads(res1.content[0].text)
+        assert payload1["ids"] == ["q1"]
+        assert "q1:0" in payload1["preview_figures"]
+
+        res2 = await client.call_tool(
+            "request_user_input_async",
+            {"questions": [{"question": "Anything else?"}]},
+        )
+        assert json.loads(res2.content[0].text) == {"ids": ["q2"]}
+
+        with pytest.raises(Exception):
+            await client.call_tool(
+                "request_user_input_async",
+                {
+                    "questions": [
+                        {
+                            "question": "Bad?",
+                            "options": [
+                                {"label": "A", "preview": "x", "preview_figure": {"type": "table"}},
+                            ],
+                        }
+                    ]
+                },
+            )
+
+        msg_res = await client.call_tool("send_message_to_user_async", {"message": "Working on it."})
+        assert json.loads(msg_res.content[0].text) == {"accepted": True}
+
+        with pytest.raises(Exception):
+            await client.call_tool("send_message_to_user_async", {"message": "   "})
