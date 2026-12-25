@@ -2,6 +2,7 @@ mod apply_patch;
 mod code_mode_client;
 mod docs;
 mod fs_ops;
+mod local_state;
 mod pragma;
 mod pty_manager;
 mod systemd;
@@ -29,6 +30,10 @@ use tracing::{error, info, warn};
 
 use crate::code_mode_client::{CodeModeHostClient, HostSupervisor, MAX_CELL_YIELD_TIME_MS};
 use crate::docs::{load_extracted_docs_file, parse_description_rs};
+use crate::local_state::{
+    ActiveCellMeta, extract_command_summary, now_unix_ms, record_exec_history,
+    spawn_local_control_socket, store_local_figures, write_active_cells_snapshot,
+};
 
 #[derive(Clone)]
 struct AppState {
@@ -38,6 +43,7 @@ struct AppState {
     hostname: String,
     os: String,
     arch: String,
+    active_cells_meta: Arc<Mutex<HashMap<String, ActiveCellMeta>>>,
 }
 
 impl AppState {
@@ -85,62 +91,6 @@ impl AppState {
     }
 }
 
-fn now_unix_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
-fn record_exec_history(started_ms: i64, finished_ms: i64, code: &str, output: &str, error_text: &str) {
-    let base = std::env::var("XDG_STATE_HOME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .map(|h| std::path::PathBuf::from(h).join(".local").join("state"))
-        });
-    let Some(base) = base else { return };
-    let path = base.join("mekugi").join("devbox-exec-history.jsonl");
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(meta) = std::fs::metadata(&path)
-        && meta.len() > 1_048_576
-        && let Ok(existing) = std::fs::read_to_string(&path)
-    {
-        let lines: Vec<&str> = existing.lines().collect();
-        let keep_from = lines.len().saturating_sub(250);
-        let trimmed = lines[keep_from..].join("\n") + "\n";
-        let _ = std::fs::write(&path, trimmed);
-    }
-    let line = json!({
-        "startedMs": started_ms,
-        "finishedMs": finished_ms,
-        "code": truncate_utf8(code, 32_768),
-        "output": truncate_utf8(output, 16_384),
-        "errorText": truncate_utf8(error_text, 4_096),
-    });
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        use std::io::Write;
-        let _ = writeln!(file, "{line}");
-    }
-}
-
 #[async_trait]
 impl DevboxBackend for AppState {
     async fn exec(&self, req: pb::ExecRequest) -> Result<pb::ExecResponse, Status> {
@@ -148,7 +98,21 @@ impl DevboxBackend for AppState {
             return Err(Status::invalid_argument("'code' must be a non-empty string"));
         }
         let started_ms = now_unix_ms();
-        let outcome = self
+        let pending_key = format!("in-flight-{}", uuid::Uuid::new_v4());
+        let cmd_summary = extract_command_summary(&req.code);
+        let workdir_str = self.client.workdir().display().to_string();
+        self.active_cells_meta.lock().await.insert(
+            pending_key.clone(),
+            ActiveCellMeta {
+                cell_id: pending_key.clone(),
+                command: cmd_summary.clone(),
+                workdir: workdir_str.clone(),
+                started_ms,
+                stoppable: false,
+            },
+        );
+        write_active_cells_snapshot(&self.active_cells_meta).await;
+        let outcome = match self
             .client
             .execute(
                 &req.code,
@@ -156,13 +120,38 @@ impl DevboxBackend for AppState {
                 (req.max_output_tokens > 0).then_some(req.max_output_tokens),
             )
             .await
-            .map_err(Status::internal)?;
+        {
+            Ok(o) => o,
+            Err(e) => {
+                self.active_cells_meta.lock().await.remove(&pending_key);
+                write_active_cells_snapshot(&self.active_cells_meta).await;
+                return Err(Status::internal(e));
+            }
+        };
+        {
+            let mut guard = self.active_cells_meta.lock().await;
+            guard.remove(&pending_key);
+            if matches!(outcome.status.as_str(), "running" | "yielded") && !outcome.cell_id.is_empty() {
+                guard.insert(
+                    outcome.cell_id.clone(),
+                    ActiveCellMeta {
+                        cell_id: outcome.cell_id.clone(),
+                        command: cmd_summary,
+                        workdir: workdir_str,
+                        started_ms,
+                        stoppable: true,
+                    },
+                );
+            }
+        }
+        write_active_cells_snapshot(&self.active_cells_meta).await;
         record_exec_history(
             started_ms,
             now_unix_ms(),
             &req.code,
             &outcome.text,
             outcome.error_text.as_deref().unwrap_or(""),
+            &outcome.figures,
         );
         Ok(pb::ExecResponse {
             cell_id: outcome.cell_id,
@@ -262,15 +251,29 @@ impl DevboxBackend for AppState {
                 return Err(err);
             }
         };
+        if matches!(outcome.status.as_str(), "running" | "yielded") && !outcome.cell_id.is_empty() {
+            self.active_cells_meta.lock().await.insert(
+                outcome.cell_id.clone(),
+                ActiveCellMeta {
+                    cell_id: outcome.cell_id.clone(),
+                    command: extract_command_summary(&start.code),
+                    workdir: self.client.workdir().display().to_string(),
+                    started_ms,
+                    stoppable: true,
+                },
+            );
+            write_active_cells_snapshot(&self.active_cells_meta).await;
+        }
         record_exec_history(
             started_ms,
             now_unix_ms(),
             &start.code,
             &outcome.text,
             outcome.error_text.as_deref().unwrap_or(""),
+            &outcome.figures,
         );
         let cell_id = outcome.cell_id.clone();
-        let is_running = outcome.status == "running" && !cell_id.is_empty();
+        let is_running = matches!(outcome.status.as_str(), "running" | "yielded") && !cell_id.is_empty();
         let send_res = outbound
             .send(Ok(pb::ExecStreamServerMsg {
                 msg: Some(pb::exec_stream_server_msg::Msg::FinalResponse(
@@ -315,6 +318,11 @@ impl DevboxBackend for AppState {
             )
             .await
             .map_err(Status::internal)?;
+        let _ = store_local_figures(&outcome.figures);
+        if !matches!(outcome.status.as_str(), "running" | "yielded") {
+            self.active_cells_meta.lock().await.remove(&req.cell_id);
+            write_active_cells_snapshot(&self.active_cells_meta).await;
+        }
         Ok(pb::WaitResponse {
             cell_id: outcome.cell_id,
             status: outcome.status,
@@ -623,6 +631,9 @@ async fn main() {
         std::process::exit(1);
     }
 
+    let active_cells_meta = Arc::new(Mutex::new(HashMap::new()));
+    write_active_cells_snapshot(&active_cells_meta).await;
+    let _control_socket = spawn_local_control_socket(client.clone(), active_cells_meta.clone());
     let state = Arc::new(AppState {
         client: client.clone(),
         expected_token: expected_token.clone(),
@@ -630,6 +641,7 @@ async fn main() {
         hostname: read_hostname(),
         os: env::consts::OS.to_owned(),
         arch: env::consts::ARCH.to_owned(),
+        active_cells_meta,
     });
 
     let grpc_server = if !grpc_listen.trim().is_empty() {
