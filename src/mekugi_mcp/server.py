@@ -87,7 +87,7 @@ def _store_figures(figures: Sequence[str], figure_dir: Path) -> str:
 DOCS_REFRESH_TTL_S = 30.0
 DOCS_RETRY_BACKOFF_S = 10.0
 
-SERVER_INSTRUCTIONS = """You are connected to one or more persistent Linux devboxes running Mekugi's V8 code-mode runtime (`codex-code-mode-host`).
+SERVER_INSTRUCTIONS = """You are connected to one or more persistent remote Linux/macOS devboxes and Docker sandboxes for running shell commands, reading/editing repository and system files, running git/tests/builds, debugging, and deploying services via Mekugi's V8 code-mode runtime (`codex-code-mode-host`).
 Use `list_boxes` to inspect available devboxes, their health, labels, and default selection.
 Use `exec` to run JavaScript that uses global `fs`/`utils`, `figure(spec)`, and nested `tools` (`exec_command`, `wait_command`, `write_stdin`, `view_image`, `apply_patch`) in the target box's default working directory (check `list_boxes` for configured `workdir`, or pass `workdir` explicitly).
 Pass optional `box` to `exec` to target a specific machine (omitting `box` routes to the server's default box).
@@ -96,8 +96,9 @@ If a script yields with a `cell_id`, poll or terminate it with `wait` (`cell_id`
 Use `request_user_input_async` for non-blocking structured questions and `send_message_to_user_async` for concise mid-turn updates or blockers (never questions or final answers)."""
 
 LIST_BOXES_DESCRIPTION = (
-    "List all configured devbox machines with their transport, default flag, live reachability/latency, "
-    "host metadata (hostname, os, arch, workdir), labels, description, and active cell/shell counts."
+    "List all configured remote Linux/macOS devbox hosts and Docker sandboxes with their "
+    "transport, default flag, live reachability/latency, host metadata (hostname, os, arch, workdir), "
+    "labels, description, and active cell/shell counts."
 )
 
 

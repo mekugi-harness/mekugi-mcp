@@ -500,3 +500,24 @@ async def test_processes_endpoints_track_yielded_cells_and_stop() -> None:
     after = http.get("/processes")
     assert after.status_code == 200
     assert after.json()["processes"] == []
+
+
+def test_tool_descriptions_lead_with_devbox_routing_summary() -> None:
+    from mekugi_mcp.code_mode_docs import EXEC_SUMMARY_LINE, WAIT_SUMMARY_LINE
+    from mekugi_mcp.server import LIST_BOXES_DESCRIPTION, SERVER_INSTRUCTIONS
+
+    assert EXEC_TOOL_DESCRIPTION.splitlines()[0] == EXEC_SUMMARY_LINE
+    exec_desc, wait_desc = render_tool_descriptions(
+        ExtractedCodeModeDocs(
+            source_repo="mekugi-harness/mekugi",
+            source_ref="test-ref",
+            exec_description_template="Run JavaScript code to orchestrate/compose tool calls\n- Keep stdout attached.",
+            wait_description_template="- Use `wait` only after `exec` yields.",
+            image_helper_description="img",
+        )
+    )
+    assert exec_desc.splitlines()[0] == EXEC_SUMMARY_LINE
+    assert "- Keep stdout attached." in exec_desc
+    assert wait_desc.splitlines()[0] == WAIT_SUMMARY_LINE
+    assert "remote Linux/macOS devbox hosts and Docker sandboxes" in LIST_BOXES_DESCRIPTION
+    assert "running shell commands" in SERVER_INSTRUCTIONS

@@ -76,8 +76,18 @@ FS_HELPER_SECTION = """Global `fs` and `utils` helpers (Node.js `fs/promises` se
 - `await fs.rename(oldPath, newPath)`, `await fs.copyFile(src, dest)`, `await fs.rm(path, { recursive?, force? }?)`, `await fs.mkdir(path, { recursive?, mode? }?)`, `await fs.chmod(path, mode)`
 - `await utils.replaceFile(path, transform | oldText, newText, opts?)`, `utils.replaceText(content, oldText, newText, opts?)`, `await utils.updateJson(path, updater)`"""
 
+EXEC_SUMMARY_LINE = (
+    "Run shell commands, read/edit code and repository files, run git/tests/builds, "
+    "inspect logs, debug apps, and deploy services on persistent remote Linux/macOS "
+    "devboxes and Docker sandboxes via JavaScript code mode."
+)
+
+WAIT_SUMMARY_LINE = (
+    "Wait on a running remote devbox `exec` cell, read its next output page, or terminate it."
+)
+
 EXEC_TOOL_DESCRIPTION = (
-    """Run JavaScript code in Mekugi's V8 code-mode isolate to orchestrate devbox tool calls.
+    f"""{EXEC_SUMMARY_LINE}
 - Pass raw JavaScript in `code` (no Markdown fences). Each call runs as an async module in a fresh V8 isolate without Node, network, or console.
 - Call nested tools on the global `tools` object:
 """
@@ -141,6 +151,12 @@ def render_tool_descriptions(
         )
         .strip()
     )
+    first_line, sep, rest = exec_body.partition("\n")
+    if first_line.strip().lower().startswith("run javascript code"):
+        exec_body = f"{EXEC_SUMMARY_LINE}{sep}{rest}" if sep else EXEC_SUMMARY_LINE
+    elif not first_line.startswith(EXEC_SUMMARY_LINE):
+        exec_body = f"{EXEC_SUMMARY_LINE}\n{exec_body}"
+
     sections = [exec_body]
     if "### `fs`" not in exec_body and "fs.readFile(" not in exec_body:
         sections.append(FS_HELPER_SECTION)
@@ -151,7 +167,10 @@ def render_tool_descriptions(
         sections.append(SBX_HELPER_SECTION)
     sections.extend((MCP_BRIDGE_NOTES, CODE_MODE_CLIENT_EXAMPLE))
     exec_description = "\n\n".join(sections)
-    wait_description = f"{docs.wait_description_template.strip()}\n{WAIT_MCP_ADDENDUM}"
+    wait_body = docs.wait_description_template.strip()
+    if wait_body.startswith("- "):
+        wait_body = f"{WAIT_SUMMARY_LINE}\n{wait_body}"
+    wait_description = f"{wait_body}\n{WAIT_MCP_ADDENDUM}"
     return exec_description, wait_description
 
 
