@@ -85,12 +85,69 @@ impl AppState {
     }
 }
 
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn record_exec_history(started_ms: i64, finished_ms: i64, code: &str, output: &str, error_text: &str) {
+    let base = std::env::var("XDG_STATE_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".local").join("state"))
+        });
+    let Some(base) = base else { return };
+    let path = base.join("mekugi").join("devbox-exec-history.jsonl");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() > 1_048_576
+        && let Ok(existing) = std::fs::read_to_string(&path)
+    {
+        let lines: Vec<&str> = existing.lines().collect();
+        let keep_from = lines.len().saturating_sub(250);
+        let trimmed = lines[keep_from..].join("\n") + "\n";
+        let _ = std::fs::write(&path, trimmed);
+    }
+    let line = json!({
+        "startedMs": started_ms,
+        "finishedMs": finished_ms,
+        "code": truncate_utf8(code, 32_768),
+        "output": truncate_utf8(output, 16_384),
+        "errorText": truncate_utf8(error_text, 4_096),
+    });
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write;
+        let _ = writeln!(file, "{line}");
+    }
+}
+
 #[async_trait]
 impl DevboxBackend for AppState {
     async fn exec(&self, req: pb::ExecRequest) -> Result<pb::ExecResponse, Status> {
         if req.code.trim().is_empty() {
             return Err(Status::invalid_argument("'code' must be a non-empty string"));
         }
+        let started_ms = now_unix_ms();
         let outcome = self
             .client
             .execute(
@@ -100,6 +157,13 @@ impl DevboxBackend for AppState {
             )
             .await
             .map_err(Status::internal)?;
+        record_exec_history(
+            started_ms,
+            now_unix_ms(),
+            &req.code,
+            &outcome.text,
+            outcome.error_text.as_deref().unwrap_or(""),
+        );
         Ok(pb::ExecResponse {
             cell_id: outcome.cell_id,
             status: outcome.status,
@@ -178,6 +242,7 @@ impl DevboxBackend for AppState {
                 })
             });
 
+        let started_ms = now_unix_ms();
         let outcome = self
             .client
             .execute_with_extra_tools(
@@ -197,6 +262,13 @@ impl DevboxBackend for AppState {
                 return Err(err);
             }
         };
+        record_exec_history(
+            started_ms,
+            now_unix_ms(),
+            &start.code,
+            &outcome.text,
+            outcome.error_text.as_deref().unwrap_or(""),
+        );
         let cell_id = outcome.cell_id.clone();
         let is_running = outcome.status == "running" && !cell_id.is_empty();
         let send_res = outbound
