@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::apply_patch::apply_patch;
 use crate::fs_ops::{FsWriteAssembler, WriteFrameAction, handle_fs_tool_call, is_fs_call};
 use crate::pragma::parse_exec_source;
-use crate::pty_manager::{ExecCommandMode, ExecCommandOptions, ProcessManager};
+use crate::pty_manager::{ExecCommandMode, ExecCommandOptions, ProcessManager, WaitMode};
 
 #[allow(clippy::result_large_err)]
 pub mod cm_pb {
@@ -189,6 +189,8 @@ fn build_nested_tool_definitions() -> Vec<cm_pb::ToolDefinition> {
             "shell": {"type": "string", "description": "Optional shell executable for cmd mode (defaults to /bin/bash)."},
             "login": {"type": "boolean", "description": "Run shell with -l login semantics in cmd mode (default true)."},
             "tty": {"type": "boolean", "description": "Allocate a PTY for interactive sessions (default false)."},
+            "background": {"type": "boolean", "description": "Start the command and immediately return its session ID without waiting (default false)."},
+            "timeout_ms": {"type": "number", "description": "Optional process timeout in ms; terminates the command if it has not exited."},
             "yield_time_ms": {"type": "number", "description": "How long to wait in ms before returning a running session ID (default 10000)."},
             "max_output_tokens": {"type": "number", "description": "Maximum output tokens to return (default 10000)."}
         },
@@ -197,13 +199,32 @@ fn build_nested_tool_definitions() -> Vec<cm_pb::ToolDefinition> {
             {"required": ["argv"]}
         ]
     });
+    let wait_command_schema = json!({
+        "type": "object",
+        "properties": {
+            "session_ids": {
+                "type": "array",
+                "items": {"type": "number"},
+                "minItems": 1,
+                "description": "One or more running shell session IDs to wait for."
+            },
+            "wait_mode": {
+                "type": "string",
+                "enum": ["any", "all"],
+                "description": "Wait until 'any' (default) or 'all' listed sessions exit."
+            },
+            "max_output_tokens": {"type": "number", "description": "Maximum output tokens to return (default 10000)."}
+        },
+        "required": ["session_ids"]
+    });
     let write_stdin_schema = json!({
         "type": "object",
         "properties": {
             "session_id": {"type": "number", "description": "Identifier of the running shell session."},
             "chars": {"type": "string", "description": "Bytes/characters to write to stdin (empty string polls output)."},
             "yield_time_ms": {"type": "number", "description": "How long to wait in ms for output (default 250)."},
-            "max_output_tokens": {"type": "number", "description": "Maximum output tokens to return (default 10000)."}
+            "max_output_tokens": {"type": "number", "description": "Maximum output tokens to return (default 10000)."},
+            "terminate": {"type": "boolean", "description": "Terminate the running shell session and return any buffered output (default false)."}
         },
         "required": ["session_id"]
     });
@@ -219,7 +240,20 @@ fn build_nested_tool_definitions() -> Vec<cm_pb::ToolDefinition> {
             kind: cm_pb::ToolKind::Function as i32,
             input_schema_json: Some(serde_json::to_vec(&exec_schema).unwrap_or_default()),
             output_schema_json: None,
-            pauses_cell_deadline: false,
+            pauses_cell_deadline: true,
+            signature: None,
+        },
+        cm_pb::ToolDefinition {
+            name: "wait_command".into(),
+            tool_name: Some(cm_pb::ToolName {
+                name: "wait_command".into(),
+                namespace: None,
+            }),
+            description: "Waits for one or more running exec_command shell sessions to exit and returns their output.".into(),
+            kind: cm_pb::ToolKind::Function as i32,
+            input_schema_json: Some(serde_json::to_vec(&wait_command_schema).unwrap_or_default()),
+            output_schema_json: None,
+            pauses_cell_deadline: true,
             signature: None,
         },
         cm_pb::ToolDefinition {
@@ -228,11 +262,11 @@ fn build_nested_tool_definitions() -> Vec<cm_pb::ToolDefinition> {
                 name: "write_stdin".into(),
                 namespace: None,
             }),
-            description: "Writes characters to an existing exec_command session and returns recent output.".into(),
+            description: "Writes characters to an existing exec_command session, polls output, or terminates it.".into(),
             kind: cm_pb::ToolKind::Function as i32,
             input_schema_json: Some(serde_json::to_vec(&write_stdin_schema).unwrap_or_default()),
             output_schema_json: None,
-            pauses_cell_deadline: false,
+            pauses_cell_deadline: true,
             signature: None,
         },
         cm_pb::ToolDefinition {
@@ -1115,7 +1149,7 @@ async fn handle_nested_tool_call(
         .map(|t| t.name.as_str())
         .unwrap_or("");
 
-    if !matches!(tool_name, "exec_command" | "write_stdin" | "apply_patch") {
+    if !matches!(tool_name, "exec_command" | "wait_command" | "write_stdin" | "apply_patch") {
         let maybe_handler = delegated_handlers
             .lock()
             .await
@@ -1189,6 +1223,54 @@ async fn handle_nested_tool_call(
                 }
             }
         }
+        "wait_command" => {
+            let Some(arr) = args.get("session_ids").and_then(|v| v.as_array()) else {
+                complete_failed(
+                    channel,
+                    call.session_id,
+                    call.invocation_id,
+                    "wait_command requires an object with non-empty 'session_ids' array".into(),
+                )
+                .await;
+                return;
+            };
+            let mut session_ids = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(sid) = item.as_i64() else {
+                    complete_failed(
+                        channel,
+                        call.session_id,
+                        call.invocation_id,
+                        "wait_command 'session_ids' elements must all be integers".into(),
+                    )
+                    .await;
+                    return;
+                };
+                session_ids.push(sid);
+            }
+            let wait_mode = match args.get("wait_mode").and_then(|v| v.as_str()) {
+                None | Some("any") => WaitMode::Any,
+                Some("all") => WaitMode::All,
+                Some(other) => {
+                    complete_failed(
+                        channel,
+                        call.session_id,
+                        call.invocation_id,
+                        format!("wait_command 'wait_mode' must be 'any' or 'all', got '{other}'"),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            pm.wait_command(
+                &session_ids,
+                wait_mode,
+                args.get("max_output_tokens")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
+            )
+            .await
+        }
         "write_stdin" => {
             let Some(sid) = args.get("session_id").and_then(|v| v.as_i64()) else {
                 complete_failed(
@@ -1207,6 +1289,7 @@ async fn handle_nested_tool_call(
                 args.get("max_output_tokens")
                     .and_then(|v| v.as_u64())
                     .map(|v| v as usize),
+                args.get("terminate").and_then(|v| v.as_bool()).unwrap_or(false),
             )
             .await
         }
@@ -1373,12 +1456,17 @@ pub(crate) fn parse_exec_command_args(args: &serde_json::Value) -> Result<ExecCo
         return Err("exec_command 'stdin' is not supported when 'tty' is true".into());
     }
 
+    let background = obj.get("background").and_then(|v| v.as_bool()).unwrap_or(false);
+    let timeout_ms = obj.get("timeout_ms").and_then(|v| v.as_u64());
+
     Ok(ExecCommandOptions {
         mode,
         workdir,
         stdin,
         env,
         tty,
+        background,
+        timeout_ms,
         yield_time_ms: obj.get("yield_time_ms").and_then(|v| v.as_u64()),
         max_output_tokens: obj
             .get("max_output_tokens")

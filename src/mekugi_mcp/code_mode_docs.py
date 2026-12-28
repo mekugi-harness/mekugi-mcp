@@ -18,8 +18,7 @@ MAX_CELL_YIELD_TIME_MS = 45_000
 NESTED_TOOL_BULLETS = """- `await tools.exec_command({ cmd: string, workdir?: string, env?: Record<string, string>, shell?: string, login?: boolean, stdin?: string, tty?: boolean, background?: boolean, timeout_ms?: number, yield_time_ms?: number, max_output_tokens?: number } | { argv: [string, ...string[]], workdir?: string, env?: Record<string, string>, stdin?: string, tty?: boolean, yield_time_ms?: number, max_output_tokens?: number }): Promise<string>`
   (`cmd` and `argv` are mutually exclusive; `argv` spawns directly without a shell, `stdin` writes raw UTF-8 bytes and closes EOF immediately)
 - `await tools.wait_command({ session_ids: number[], wait_mode?: "any" | "all", max_output_tokens?: number }): Promise<string>`
-- `await tools.write_stdin({ session_id: number, chars?: string, yield_time_ms?: number, max_output_tokens?: number }): Promise<string>`
-- `await tools.view_image({ path: string }): Promise<{ image_url: string }>`
+- `await tools.write_stdin({ session_id: number, chars?: string, yield_time_ms?: number, max_output_tokens?: number, terminate?: boolean }): Promise<string>`
 - `await tools.apply_patch(patch: string): Promise<string>` (Codex `*** Begin Patch` ... `*** End Patch` format)"""
 
 NESTED_TOOLS_SECTION = f"Nested tools available on `tools`:\n{NESTED_TOOL_BULLETS}"

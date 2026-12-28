@@ -394,9 +394,10 @@ def test_exec_tool_docs_match_mekugi_code_mode_contract() -> None:
             )
         )[0],
     ):
+        assert "tools.view_image(" not in desc
         for token in (
             "tools.wait_command(",
-            "tools.view_image(",
+            "terminate?: boolean",
             "mfinspect",
             "mcat",
             "msymbol",

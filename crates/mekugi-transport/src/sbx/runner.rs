@@ -746,9 +746,20 @@ fn build_sandbox_tool_definitions() -> Vec<cm_pb::ToolDefinition> {
             "shell": {"type": "string"},
             "login": {"type": "boolean"},
             "tty": {"type": "boolean"},
+            "background": {"type": "boolean"},
+            "timeout_ms": {"type": "number"},
             "yield_time_ms": {"type": "number"},
             "max_output_tokens": {"type": "number"}
         }
+    });
+    let wait_command_schema = json!({
+        "type": "object",
+        "properties": {
+            "session_ids": {"type": "array", "items": {"type": "number"}, "minItems": 1},
+            "wait_mode": {"type": "string", "enum": ["any", "all"]},
+            "max_output_tokens": {"type": "number"}
+        },
+        "required": ["session_ids"]
     });
     let write_stdin_schema = json!({
         "type": "object",
@@ -756,7 +767,8 @@ fn build_sandbox_tool_definitions() -> Vec<cm_pb::ToolDefinition> {
             "session_id": {"type": "number"},
             "chars": {"type": "string"},
             "yield_time_ms": {"type": "number"},
-            "max_output_tokens": {"type": "number"}
+            "max_output_tokens": {"type": "number"},
+            "terminate": {"type": "boolean"}
         },
         "required": ["session_id"]
     });
@@ -780,7 +792,20 @@ fn build_sandbox_tool_definitions() -> Vec<cm_pb::ToolDefinition> {
             kind: cm_pb::ToolKind::Function as i32,
             input_schema_json: Some(serde_json::to_vec(&exec_schema).unwrap_or_default()),
             output_schema_json: None,
-            pauses_cell_deadline: false,
+            pauses_cell_deadline: true,
+            signature: None,
+        },
+        cm_pb::ToolDefinition {
+            name: "wait_command".into(),
+            tool_name: Some(cm_pb::ToolName {
+                name: "wait_command".into(),
+                namespace: None,
+            }),
+            description: "Waits for one or more running sandbox process sessions to exit.".into(),
+            kind: cm_pb::ToolKind::Function as i32,
+            input_schema_json: Some(serde_json::to_vec(&wait_command_schema).unwrap_or_default()),
+            output_schema_json: None,
+            pauses_cell_deadline: true,
             signature: None,
         },
         cm_pb::ToolDefinition {
@@ -793,7 +818,7 @@ fn build_sandbox_tool_definitions() -> Vec<cm_pb::ToolDefinition> {
             kind: cm_pb::ToolKind::Function as i32,
             input_schema_json: Some(serde_json::to_vec(&write_stdin_schema).unwrap_or_default()),
             output_schema_json: None,
-            pauses_cell_deadline: false,
+            pauses_cell_deadline: true,
             signature: None,
         },
         cm_pb::ToolDefinition {
@@ -908,6 +933,7 @@ async fn handle_sandbox_tool_call(
             )
             .await
         }
+        "wait_command" => run_sandbox_wait_command(&client, &rec, &args, &process_sessions).await,
         "write_stdin" => run_sandbox_write_stdin(&client, &rec, &args, &process_sessions).await,
         "apply_patch" => run_sandbox_apply_patch(&client, &rec, &args).await,
         other => Err(format!("Unknown nested tool: {other}")),
@@ -964,10 +990,14 @@ async fn run_sandbox_exec_command(
         .unwrap_or_default();
     let tty = args.get("tty").and_then(Value::as_bool).unwrap_or(false);
     let stdin_data = args.get("stdin").and_then(Value::as_str);
-    let yield_ms = args
-        .get("yield_time_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(u64::from(DEFAULT_YIELD_TIME_MS));
+    let background = args.get("background").and_then(Value::as_bool).unwrap_or(false);
+    let yield_ms = if background {
+        0
+    } else {
+        args.get("yield_time_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::from(DEFAULT_YIELD_TIME_MS))
+    };
 
     let cmd: Vec<String> = if let Some(argv) = args.get("argv").and_then(Value::as_array) {
         argv.iter()
@@ -1038,6 +1068,113 @@ async fn run_sandbox_exec_command(
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
+}
+
+async fn run_sandbox_wait_command(
+    client: &SbxClient,
+    rec: &SandboxRecord,
+    args: &Value,
+    process_sessions: &Arc<Mutex<HashMap<i64, TrackedProcess>>>,
+) -> Result<String, String> {
+    let arr = args
+        .get("session_ids")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "wait_command requires a non-empty 'session_ids' array".to_owned())?;
+    let mut unique_ids = Vec::with_capacity(arr.len());
+    for item in arr {
+        let sid = item
+            .as_i64()
+            .ok_or_else(|| "wait_command 'session_ids' elements must all be integers".to_owned())?;
+        if !unique_ids.contains(&sid) {
+            unique_ids.push(sid);
+        }
+    }
+    if unique_ids.is_empty() {
+        return Err("wait_command requires a non-empty 'session_ids' array".into());
+    }
+    let wait_all = match args.get("wait_mode").and_then(Value::as_str) {
+        None | Some("any") => false,
+        Some("all") => true,
+        Some(other) => {
+            return Err(format!(
+                "wait_command 'wait_mode' must be 'any' or 'all', got '{other}'"
+            ));
+        }
+    };
+
+    let mut tracked: Vec<(i64, TrackedProcess, String, Option<i32>)> = {
+        let map = process_sessions.lock().await;
+        let mut out = Vec::with_capacity(unique_ids.len());
+        for sid in &unique_ids {
+            let entry = map
+                .get(sid)
+                .cloned()
+                .ok_or_else(|| format!("Unknown sandbox session ID {sid}"))?;
+            out.push((*sid, entry, String::new(), None));
+        }
+        out
+    };
+
+    let start = Instant::now();
+    loop {
+        let mut exited_count = 0usize;
+        for (_, entry, acc, exit_code) in &mut tracked {
+            if exit_code.is_some() {
+                exited_count += 1;
+                continue;
+            }
+            let page = client
+                .read_process_output(rec, &entry.process_id, entry.resume_from.as_deref())
+                .await
+                .map_err(|e| e.to_string())?;
+            acc.push_str(&page.text);
+            if page.next_resume_from.is_some() {
+                entry.resume_from = page.next_resume_from;
+            }
+            if let Some(code) = page.exit_code {
+                *exit_code = Some(code);
+                exited_count += 1;
+            }
+        }
+        let done = if wait_all {
+            exited_count == tracked.len()
+        } else {
+            exited_count > 0
+        };
+        if done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    let wall = start.elapsed().as_secs_f64();
+    let mut map = process_sessions.lock().await;
+    let mut sections = Vec::with_capacity(tracked.len());
+    for (sid, entry, acc, exit_code) in tracked {
+        let body = if let Some(code) = exit_code {
+            map.remove(&sid);
+            format!("Wall time: {wall:.4} seconds
+Process exited with code {code}
+Output:
+{acc}")
+        } else {
+            if let Some(stored) = map.get_mut(&sid) {
+                stored.resume_from = entry.resume_from;
+            }
+            format!("Wall time: {wall:.4} seconds
+Process running with session ID {sid}
+Output:
+{acc}")
+        };
+        if unique_ids.len() == 1 {
+            return Ok(body);
+        }
+        sections.push(format!("=== Session {sid} ===
+{body}"));
+    }
+    Ok(sections.join("
+
+"))
 }
 
 async fn run_sandbox_write_stdin(

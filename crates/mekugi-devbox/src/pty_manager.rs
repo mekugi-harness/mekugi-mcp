@@ -49,6 +49,12 @@ pub enum ExecCommandMode {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitMode {
+    Any,
+    All,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecCommandOptions {
     pub mode: ExecCommandMode,
@@ -56,6 +62,8 @@ pub struct ExecCommandOptions {
     pub stdin: Option<String>,
     pub env: Option<HashMap<String, String>>,
     pub tty: bool,
+    pub background: bool,
+    pub timeout_ms: Option<u64>,
     pub yield_time_ms: Option<u64>,
     pub max_output_tokens: Option<usize>,
 }
@@ -79,6 +87,60 @@ pub fn truncate_output(text: &str, max_tokens: usize) -> String {
 {tail_str}")
 }
 
+const SHELL_HELPER_NAMES: &[&str] = &["mcat", "mfinspect", "msymbol", "mrun"];
+
+fn find_mekugi_app_server() -> Option<PathBuf> {
+    if let Ok(host_bin) = std::env::var("CODE_MODE_HOST_BIN")
+        && let Some(parent) = Path::new(&host_bin).parent()
+    {
+        let candidate = parent.join("mekugi-app-server");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let candidate = parent.join("mekugi-app-server");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("mekugi-app-server");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn prepare_shell_helper_bin(session_tmp: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::symlink;
+    let target = find_mekugi_app_server()?;
+    let bin_dir = session_tmp.join("bin");
+    std::fs::create_dir_all(&bin_dir).ok()?;
+    for name in SHELL_HELPER_NAMES {
+        let link = bin_dir.join(name);
+        if let Ok(existing) = std::fs::read_link(&link)
+            && existing == target
+        {
+            continue;
+        }
+        let _ = std::fs::remove_file(&link);
+        let _ = symlink(&target, &link);
+    }
+    Some(bin_dir)
+}
+
+#[cfg(not(unix))]
+fn prepare_shell_helper_bin(_session_tmp: &Path) -> Option<PathBuf> {
+    None
+}
+
 struct ManagedSession {
     handle: ProcessHandle,
     started_at: Instant,
@@ -87,6 +149,7 @@ struct ManagedSession {
     exit_rx: watch::Receiver<bool>,
     reader_task: JoinHandle<()>,
     reaper_task: JoinHandle<()>,
+    timeout_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl ManagedSession {
@@ -99,10 +162,17 @@ impl ManagedSession {
         String::from_utf8_lossy(&data).into_owned()
     }
 
-    fn terminate(&self) {
-        self.handle.terminate();
+    async fn abort_background_tasks(&self) {
         self.reader_task.abort();
         self.reaper_task.abort();
+        if let Some(task) = self.timeout_task.lock().await.take() {
+            task.abort();
+        }
+    }
+
+    async fn terminate(&self) {
+        self.handle.terminate();
+        self.abort_background_tasks().await;
     }
 }
 
@@ -110,20 +180,31 @@ pub struct ProcessManager {
     default_workdir: PathBuf,
     default_shell: String,
     session_tmp: PathBuf,
+    helper_bin_dir: Option<PathBuf>,
     next_id: AtomicI64,
     sessions: Arc<Mutex<HashMap<i64, Arc<ManagedSession>>>>,
 }
 
 impl ProcessManager {
     pub fn new(default_workdir: PathBuf, default_shell: String) -> Self {
-        let session_tmp = std::env::var("SESSION_TMP")
+        let fallback_tmp = std::env::temp_dir().join("mekugi-session");
+        let candidate = std::env::var("SESSION_TMP")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("/tmp/mekugi-session"));
-        let _ = std::fs::create_dir_all(&session_tmp);
+            .unwrap_or_else(|| fallback_tmp.clone());
+        let session_tmp = if std::fs::create_dir_all(&candidate).is_ok() {
+            candidate
+        } else {
+            let _ = std::fs::create_dir_all(&fallback_tmp);
+            fallback_tmp
+        };
+        let helper_bin_dir = prepare_shell_helper_bin(&session_tmp);
         Self {
             default_workdir,
             default_shell,
             session_tmp,
+            helper_bin_dir,
             next_id: AtomicI64::new(1000),
             sessions: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -151,12 +232,18 @@ impl ProcessManager {
     }
 
     fn build_env(&self, extra_env: Option<&HashMap<String, String>>) -> HashMap<String, String> {
-        Self::build_env_from(std::env::vars(), &self.session_tmp, extra_env)
+        Self::build_env_from(
+            std::env::vars(),
+            &self.session_tmp,
+            self.helper_bin_dir.as_deref(),
+            extra_env,
+        )
     }
 
     fn build_env_from<I>(
         base_vars: I,
         session_tmp: &Path,
+        helper_bin_dir: Option<&Path>,
         extra_env: Option<&HashMap<String, String>>,
     ) -> HashMap<String, String>
     where
@@ -168,6 +255,19 @@ impl ProcessManager {
         }
         env.insert("SESSION_TMP".into(), session_tmp.display().to_string());
         env.entry("TERM".into()).or_insert_with(|| "xterm-256color".into());
+        if let Some(bin_dir) = helper_bin_dir {
+            let bin_str = bin_dir.display().to_string();
+            let current = env.get("PATH").cloned().unwrap_or_default();
+            let already = std::env::split_paths(&current).any(|p| p == bin_dir);
+            if !already {
+                let updated = if current.is_empty() {
+                    bin_str
+                } else {
+                    format!("{bin_str}:{current}")
+                };
+                env.insert("PATH".into(), updated);
+            }
+        }
         if let Some(extra) = extra_env {
             for (k, v) in extra {
                 env.insert(k.clone(), v.clone());
@@ -291,7 +391,19 @@ impl ProcessManager {
             exit_rx: exit_watch_rx,
             reader_task,
             reaper_task,
+            timeout_task: Mutex::new(None),
         });
+
+        if let Some(timeout_ms) = options.timeout_ms.filter(|&ms| ms > 0) {
+            let timed = managed.clone();
+            let handle = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
+                if !timed.handle.has_exited() {
+                    timed.handle.terminate();
+                }
+            });
+            *managed.timeout_task.lock().await = Some(handle);
+        }
 
         self.sessions.lock().await.insert(session_id, managed.clone());
 
@@ -310,10 +422,14 @@ impl ProcessManager {
             }
         }
 
-        let wait_ms = options
-            .yield_time_ms
-            .unwrap_or(DEFAULT_SHELL_YIELD_TIME_MS)
-            .min(MAX_SHELL_YIELD_TIME_MS);
+        let wait_ms = if options.background {
+            0
+        } else {
+            options
+                .yield_time_ms
+                .unwrap_or(DEFAULT_SHELL_YIELD_TIME_MS)
+                .min(MAX_SHELL_YIELD_TIME_MS)
+        };
         let max_tokens = options
             .max_output_tokens
             .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
@@ -329,6 +445,7 @@ impl ProcessManager {
         chars: &str,
         yield_time_ms: Option<u64>,
         max_output_tokens: Option<usize>,
+        terminate: bool,
     ) -> Result<String, String> {
         let managed = self
             .sessions
@@ -338,16 +455,155 @@ impl ProcessManager {
             .cloned()
             .ok_or_else(|| format!("Unknown or expired shell session ID: {session_id}"))?;
 
+        let max_tokens = max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS).max(100);
+
+        if terminate {
+            let elapsed = managed.started_at.elapsed().as_secs_f64();
+            managed.terminate().await;
+            self.sessions.lock().await.remove(&session_id);
+            let raw_output = managed.drain_output().await;
+            let output = self.format_output_with_spill(session_id, &raw_output, max_tokens);
+            return Ok(format!(
+                "Wall time: {elapsed:.4} seconds
+Process terminated (session ID {session_id})
+Output:
+{output}"
+            ));
+        }
+
         if !chars.is_empty() {
             let tx = managed.handle.writer_sender();
             let _ = tx.send(chars.as_bytes().to_vec()).await;
         }
 
         let wait_ms = yield_time_ms.unwrap_or(250).min(MAX_SHELL_YIELD_TIME_MS);
-        let max_tokens = max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS).max(100);
 
         self.wait_for_session(session_id, managed, wait_ms, max_tokens)
             .await
+    }
+
+    pub async fn wait_command(
+        &self,
+        session_ids: &[i64],
+        wait_mode: WaitMode,
+        max_output_tokens: Option<usize>,
+    ) -> Result<String, String> {
+        if session_ids.is_empty() {
+            return Err("wait_command requires a non-empty 'session_ids' array".into());
+        }
+        let mut unique_ids = Vec::with_capacity(session_ids.len());
+        for &sid in session_ids {
+            if !unique_ids.contains(&sid) {
+                unique_ids.push(sid);
+            }
+        }
+
+        let entries: Vec<(i64, Arc<ManagedSession>)> = {
+            let map = self.sessions.lock().await;
+            let mut out = Vec::with_capacity(unique_ids.len());
+            for sid in &unique_ids {
+                let managed = map
+                    .get(sid)
+                    .cloned()
+                    .ok_or_else(|| format!("Unknown or expired shell session ID: {sid}"))?;
+                out.push((*sid, managed));
+            }
+            out
+        };
+
+        let watches: Vec<watch::Receiver<bool>> =
+            entries.iter().map(|(_, m)| m.exit_rx.clone()).collect();
+
+        loop {
+            let exited_count = entries
+                .iter()
+                .zip(watches.iter())
+                .filter(|((_, m), rx)| *rx.borrow() || m.handle.has_exited())
+                .count();
+            let done = match wait_mode {
+                WaitMode::Any => exited_count > 0,
+                WaitMode::All => exited_count == entries.len(),
+            };
+            if done {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                break;
+            }
+            let mut waiters = tokio::task::JoinSet::new();
+            for (idx, rx) in watches.iter().enumerate() {
+                if !(*rx.borrow() || entries[idx].1.handle.has_exited()) {
+                    let mut rx_clone = rx.clone();
+                    waiters.spawn(async move {
+                        let _ = rx_clone.changed().await;
+                    });
+                }
+            }
+            if waiters.is_empty() {
+                break;
+            }
+            let _ = waiters.join_next().await;
+            waiters.abort_all();
+        }
+
+        let max_tokens = max_output_tokens
+            .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+            .max(100);
+        let per_session_tokens = (max_tokens / entries.len()).max(100);
+
+        let mut sections = Vec::with_capacity(entries.len());
+        for (sid, managed) in entries {
+            let elapsed = managed.started_at.elapsed().as_secs_f64();
+            let raw_output = managed.drain_output().await;
+            let output = self.format_output_with_spill(sid, &raw_output, per_session_tokens);
+            let exited = *managed.exit_rx.borrow() || managed.handle.has_exited();
+            let body = if exited {
+                let code = managed.handle.exit_code().unwrap_or(-1);
+                let mut map = self.sessions.lock().await;
+                if let Some(removed) = map.remove(&sid) {
+                    removed.abort_background_tasks().await;
+                }
+                format!(
+                    "Wall time: {elapsed:.4} seconds
+Process exited with code {code}
+Output:
+{output}"
+                )
+            } else {
+                format!(
+                    "Wall time: {elapsed:.4} seconds
+Process running with session ID {sid}
+Output:
+{output}"
+                )
+            };
+            if unique_ids.len() == 1 {
+                return Ok(body);
+            }
+            sections.push(format!("=== Session {sid} ===
+{body}"));
+        }
+        Ok(sections.join("
+
+"))
+    }
+
+    fn format_output_with_spill(&self, session_id: i64, raw: &str, max_tokens: usize) -> String {
+        let max_chars = max_tokens.saturating_mul(CHARS_PER_TOKEN).max(256);
+        if raw.chars().count() <= max_chars {
+            return raw.to_owned();
+        }
+        let truncated = truncate_output(raw, max_tokens);
+        let total_lines = raw.lines().count();
+        let log_path = self.session_tmp.join(format!("cmd-{session_id}.log"));
+        if std::fs::write(&log_path, raw.as_bytes()).is_ok() {
+            format!(
+                "{truncated}
+[total_lines={total_lines} log_path={}]",
+                log_path.display()
+            )
+        } else {
+            format!("{truncated}
+[total_lines={total_lines}]")
+        }
     }
 
     async fn wait_for_session(
@@ -381,14 +637,14 @@ impl ProcessManager {
         }
 
         let elapsed = managed.started_at.elapsed().as_secs_f64();
-        let output = truncate_output(&managed.drain_output().await, max_tokens);
+        let raw_output = managed.drain_output().await;
+        let output = self.format_output_with_spill(session_id, &raw_output, max_tokens);
 
         if *exit_watch.borrow() || managed.handle.has_exited() {
             let code = managed.handle.exit_code().unwrap_or(-1);
             let mut map = self.sessions.lock().await;
             if let Some(removed) = map.remove(&session_id) {
-                removed.reader_task.abort();
-                removed.reaper_task.abort();
+                removed.abort_background_tasks().await;
             }
             Ok(format!(
                 "Wall time: {elapsed:.4} seconds
@@ -407,9 +663,12 @@ Output:
     }
 
     pub async fn close_all(&self) {
-        let mut map = self.sessions.lock().await;
-        for (_, session) in map.drain() {
-            session.terminate();
+        let sessions: Vec<Arc<ManagedSession>> = {
+            let mut map = self.sessions.lock().await;
+            map.drain().map(|(_, s)| s).collect()
+        };
+        for session in sessions {
+            session.terminate().await;
         }
     }
 }
@@ -430,6 +689,8 @@ mod tests {
             stdin: None,
             env: None,
             tty: false,
+            background: false,
+            timeout_ms: None,
             yield_time_ms: Some(5000),
             max_output_tokens: None,
         }
@@ -445,6 +706,8 @@ mod tests {
             stdin: None,
             env: None,
             tty: false,
+            background: false,
+            timeout_ms: None,
             yield_time_ms: Some(5000),
             max_output_tokens: None,
         }
@@ -572,7 +835,7 @@ mod tests {
         let sid: i64 = sid_str.trim().parse().unwrap();
 
         let cont = mgr
-            .write_stdin(sid, "ping-from-write-stdin\n", Some(500), None)
+            .write_stdin(sid, "ping-from-write-stdin\n", Some(500), None, false)
             .await
             .unwrap();
         assert!(cont.contains("ping-from-write-stdin"), "cont={cont}");
@@ -641,7 +904,7 @@ mod tests {
         extra.insert("DEVBOX_PORT".to_owned(), "9090".to_owned());
         extra.insert("CUSTOM_VAR".to_owned(), "ok".to_owned());
 
-        let env = ProcessManager::build_env_from(base, Path::new("/tmp/session"), Some(&extra));
+        let env = ProcessManager::build_env_from(base, Path::new("/tmp/session"), None, Some(&extra));
         assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
         assert_eq!(env.get("SESSION_TMP").map(String::as_str), Some("/tmp/session"));
         assert_eq!(env.get("CUSTOM_VAR").map(String::as_str), Some("ok"));
@@ -688,5 +951,74 @@ mod tests {
         );
         assert!(out.contains("Process running with session ID"), "out={out}");
         mgr.close_all().await;
+    }
+
+    #[tokio::test]
+    async fn test_background_wait_command_and_terminate() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = ProcessManager::new(tmp.path().to_path_buf(), "/bin/bash".to_owned());
+
+        let mut fast = shell_opts("sleep 0.15 && echo fast-done");
+        fast.background = true;
+        let out_fast = mgr.exec_command(fast).await.unwrap();
+        assert!(out_fast.contains("Process running with session ID "));
+        let sid_fast: i64 = out_fast
+            .lines()
+            .find_map(|l| l.strip_prefix("Process running with session ID "))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        let mut slow = shell_opts("sleep 30");
+        slow.background = true;
+        let out_slow = mgr.exec_command(slow).await.unwrap();
+        let sid_slow: i64 = out_slow
+            .lines()
+            .find_map(|l| l.strip_prefix("Process running with session ID "))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        // wait_mode = Any returns as soon as fast completes while slow stays running.
+        let any_out = mgr
+            .wait_command(&[sid_fast, sid_slow], WaitMode::Any, None)
+            .await
+            .unwrap();
+        assert!(any_out.contains("fast-done"), "any_out={any_out}");
+        assert!(any_out.contains("Process exited with code 0"), "any_out={any_out}");
+        assert!(any_out.contains(&format!("Process running with session ID {sid_slow}")));
+
+        // Terminate the still-running slow session cleanly via write_stdin(terminate=true).
+        let term_out = mgr
+            .write_stdin(sid_slow, "", None, None, true)
+            .await
+            .unwrap();
+        assert!(term_out.contains("Process terminated"), "term_out={term_out}");
+        assert_eq!(mgr.active_session_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn test_exec_command_timeout_ms_terminates_process() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = ProcessManager::new(tmp.path().to_path_buf(), "/bin/bash".to_owned());
+
+        let mut opts = shell_opts("sleep 10");
+        opts.timeout_ms = Some(150);
+        opts.yield_time_ms = Some(2000);
+        let out = mgr.exec_command(opts).await.unwrap();
+        assert!(out.contains("Process exited with code "), "out={out}");
+    }
+
+    #[tokio::test]
+    async fn test_truncated_output_writes_log_path() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = ProcessManager::new(tmp.path().to_path_buf(), "/bin/bash".to_owned());
+        let mut opts = shell_opts(r#"python3 -c 'print("x" * 5000)'"#);
+        opts.max_output_tokens = Some(100);
+        let out = mgr.exec_command(opts).await.unwrap();
+        assert!(out.contains("log_path="), "out={out}");
+        assert!(out.contains("total_lines="), "out={out}");
     }
 }
