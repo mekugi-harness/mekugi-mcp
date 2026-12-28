@@ -50,6 +50,7 @@ async fn start_devbox(
         .env("CODE_MODE_HOST_BIN", host_bin)
         .env("CODE_MODE_HOST_TARGET", format!("127.0.0.1:{cm_port}"))
         .env("DEVBOX_WORKDIR", workdir)
+        .env("XDG_STATE_HOME", workdir)
         .env("DEVBOX_HOST", "127.0.0.1")
         .env("DEVBOX_PORT", http_port.to_string())
         .env("DEVBOX_GRPC_ADDR", format!("127.0.0.1:{grpc_port}"))
@@ -169,6 +170,31 @@ async fn test_rust_devbox_multi_box_cluster_e2e() {
     .unwrap();
 
     let cluster = Arc::new(ClusterManager::new(cfg, None).unwrap());
+
+    let chat = "a".repeat(24);
+    let turn = "b".repeat(32);
+    let receipt = mekugi_transport::pb::WakeupReceipt {
+        ticket: format!("{chat}:{turn}"),
+        id: "w1".into(),
+        at: "2030-01-01T00:00:00Z".into(),
+        reason: "Check CI".into(),
+    };
+    let journal = dir_a.join(format!("mekugi/devbox-wakeups/{chat}.jsonl"));
+    let unauthorized = bad_cluster.resolve_box(None).unwrap();
+    assert!(unauthorized.record_wakeup(receipt.clone()).await.is_err());
+    let default = cluster.resolve_box(None).unwrap();
+    let mut invalid = receipt.clone();
+    invalid.ticket = format!("../{}:{turn}", "a".repeat(21));
+    assert!(default.record_wakeup(invalid).await.is_err());
+    assert!(!journal.exists());
+    default.record_wakeup(receipt.clone()).await.unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(journal).unwrap()).unwrap();
+    assert_eq!(saved["id"], receipt.id);
+    assert_eq!(saved["at"], receipt.at);
+    assert_eq!(saved["turn"], turn);
+    assert_eq!(saved["reason"], receipt.reason);
+    assert!(saved["startedMs"].as_i64().unwrap() > 0);
 
     // 3. list_boxes + GetCodeModeDocs over gRPC
     let boxes = cluster.list_boxes(1500).await;

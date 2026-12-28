@@ -684,7 +684,8 @@ def create_mcp_server(
     @mcp.tool(
         name="schedule_wakeup",
         description=(
-            "Wake this thread once when idle, even after restart. "
+            "Wake a connected Mekugi thread once when idle. Gemini requires the "
+            "current turn’s ticket; standalone Gemini Web cannot resume a thread. "
             "Use after or at for a user-requested follow-up. No new user input."
         ),
         annotations=tool_annotations,
@@ -702,6 +703,10 @@ def create_mcp_server(
         reason: Annotated[
             str | None,
             Field(description="Optional reminder label, not a prompt (512 bytes max)."),
+        ] = None,
+        ticket: Annotated[
+            str | None,
+            Field(description="Copy this turn's Mekugi wake-up ticket verbatim when supplied."),
         ] = None,
     ) -> str:
         enforce_allowed_email(
@@ -749,8 +754,14 @@ def create_mcp_server(
             due = parsed.astimezone(UTC)
         if due <= now:
             raise ValueError("wake-up must be in the future")
-        wid = f"w{next(wakeup_counter)}"
         iso = due.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        if ticket is not None:
+            if not re.fullmatch(r"[a-f0-9]{24}:[a-f0-9]{32}", ticket):
+                raise ValueError("invalid Mekugi wake-up ticket")
+            wid = f"w{uuid.uuid4().hex}"
+            await transport.record_wakeup(ticket, wid, iso, reason or "")
+        else:
+            wid = f"w{next(wakeup_counter)}"
         return json.dumps({"id": wid, "at": iso})
 
     @mcp.tool(

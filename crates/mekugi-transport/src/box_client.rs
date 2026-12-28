@@ -333,6 +333,24 @@ impl BoxNode {
         }
     }
 
+    pub async fn record_wakeup(&self, receipt: pb::WakeupReceipt) -> Result<(), TransportError> {
+        let BoxTransport::Grpc(pool) = &self.transport else {
+            return Err(TransportError::Http {
+                box_name: self.config.name.clone(),
+                message: "Wake-up receipts require a gRPC devbox".into(),
+            });
+        };
+        let request = pool.build_request(receipt, Duration::from_secs(5));
+        pool.next_client()
+            .record_wakeup(request)
+            .await
+            .map_err(|status| TransportError::Grpc {
+                box_name: self.config.name.clone(),
+                message: status.to_string(),
+            })?;
+        Ok(())
+    }
+
     pub async fn exec(
         &self,
         code: String,

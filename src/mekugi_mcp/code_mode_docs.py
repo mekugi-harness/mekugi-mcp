@@ -68,7 +68,7 @@ SHELL_HELPERS_SECTION = """Session shell helpers on `PATH` (ordinary pipes work;
 ASYNC_USER_SECTION = """Async user communication:
 - `request_user_input_async({ questions: [{ question, header?, options?: [{ label, description?, preview?, preview_figure?, recommended? }] }] })`: ask structured questions without blocking the turn (returns `{"ids":[...]}`; replies arrive in `<question_answers>[...]</question_answers>`).
 - `send_message_to_user_async({ message })`: send a concise non-blocking update, blocker, or mid-turn answer (never questions or final answers).
-- `schedule_wakeup({ after?, at?, reason? })`: wake this thread once when idle, even after restart (pass exactly one of `after` like `30s`/`5m`/`24h`/`2d` or RFC 3339 `at`; optional `reason` label).
+- `schedule_wakeup({ after?, at?, reason?, ticket? })`: wake a connected Mekugi thread once when idle. Gemini requires the current turn’s ticket (pass exactly one of `after` like `30s`/`5m`/`24h`/`2d` or RFC 3339 `at`; optional `reason` label).
 - `switch_project({ cwd })`: move this thread to another absolute project directory from the next step, including resume."""
 
 FS_HELPER_SECTION = """Global `fs` and `utils` helpers (Node.js `fs/promises` semantics, relative to devbox workdir):

@@ -369,6 +369,10 @@ impl DevboxBackend for AppState {
         })
     }
 
+    async fn record_wakeup(&self, receipt: pb::WakeupReceipt) -> Result<(), Status> {
+        local_state::record_wakeup(receipt).await
+    }
+
     async fn get_code_mode_docs(&self) -> Result<pb::GetCodeModeDocsResponse, Status> {
         let Some(d) = &self.extracted_docs else {
             return Err(Status::not_found("Extracted code-mode docs not available"));

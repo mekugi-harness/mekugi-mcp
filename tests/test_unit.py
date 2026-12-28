@@ -467,6 +467,31 @@ async def test_async_user_tools_validate_and_return_ids() -> None:
 
 
 @pytest.mark.asyncio
+async def test_gemini_wakeup_receipt() -> None:
+    from unittest.mock import AsyncMock
+
+    from fastmcp.exceptions import ToolError
+
+    transport = AsyncMock()
+    transport.sbx_enabled = False
+    mcp = create_mcp_server(cluster_transport=transport, use_env_auth=False)
+    ticket = "a" * 24 + ":" + "b" * 32
+    args = {"after": "15m", "reason": "Check CI", "ticket": ticket}
+    async with Client(mcp) as client:
+        with pytest.raises(ToolError, match="ticket"):
+            await client.call_tool("schedule_wakeup", {**args, "ticket": "../bad"})
+        transport.record_wakeup.assert_not_awaited()
+        result = await client.call_tool("schedule_wakeup", args)
+        receipt = json.loads(result.content[0].text)
+        transport.record_wakeup.assert_awaited_once_with(
+            ticket, receipt["id"], receipt["at"], "Check CI"
+        )
+        transport.record_wakeup.side_effect = RuntimeError("devbox offline")
+        with pytest.raises(ToolError, match="devbox offline"):
+            await client.call_tool("schedule_wakeup", args)
+
+
+@pytest.mark.asyncio
 async def test_schedule_wakeup_and_switch_project_tools() -> None:
     from datetime import UTC, datetime, timedelta
 

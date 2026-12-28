@@ -173,6 +173,27 @@ impl PyClusterTransport {
         self.manager.sbx_enabled()
     }
 
+    fn record_wakeup<'py>(
+        &self,
+        py: Python<'py>,
+        ticket: String,
+        id: String,
+        at: String,
+        reason: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let node = self.manager.resolve_box(None).map_err(map_transport_err)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            node.record_wakeup(crate::pb::WakeupReceipt {
+                ticket,
+                id,
+                at,
+                reason,
+            })
+            .await
+            .map_err(map_transport_err)
+        })
+    }
+
     #[pyo3(signature = (code, box_name=None, yield_time_ms=10_000, max_output_tokens=10_000, workdir=None))]
     fn exec<'py>(
         &self,

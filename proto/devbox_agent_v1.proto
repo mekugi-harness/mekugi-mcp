@@ -9,9 +9,21 @@ service DevboxAgent {
   rpc Exec(ExecRequest) returns (ExecResponse);
   rpc ExecStream(stream ExecStreamClientMsg) returns (stream ExecStreamServerMsg);
   rpc Wait(WaitRequest) returns (WaitResponse);
+  rpc RecordWakeup(WakeupReceipt) returns (RecordWakeupResponse);
   rpc GetInfo(GetInfoRequest) returns (GetInfoResponse);
   rpc GetCodeModeDocs(GetCodeModeDocsRequest) returns (GetCodeModeDocsResponse);
 }
+
+// Gemini omits MCP results. Deposit the tool receipt on the connector
+// host; only the connector owns timers and knows which thread to resume.
+message WakeupReceipt {
+  string ticket = 1;
+  string id = 2;
+  string at = 3;
+  string reason = 4;
+}
+
+message RecordWakeupResponse {}
 
 message ExecRequest {
   string code = 1;
