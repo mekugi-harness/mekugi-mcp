@@ -28,7 +28,7 @@ use tracing::{error, info, warn};
 
 use crate::code_mode_client::{CodeModeHostClient, HostSupervisor, MAX_CELL_YIELD_TIME_MS};
 use crate::local_state::{
-    ActiveCellMeta, extract_command_summary, now_unix_ms, record_exec_history,
+    ActiveCellMeta, PendingCellReceipt, extract_command_summary, now_unix_ms, record_exec_history,
     spawn_local_control_socket, store_local_figures, write_active_cells_snapshot,
 };
 
@@ -40,6 +40,7 @@ struct AppState {
     os: String,
     arch: String,
     active_cells_meta: Arc<Mutex<HashMap<String, ActiveCellMeta>>>,
+    pending_receipts: Arc<Mutex<HashMap<String, PendingCellReceipt>>>,
 }
 
 impl AppState {
@@ -64,6 +65,58 @@ impl AppState {
                 StatusCode::UNAUTHORIZED,
                 Json(json!({"error": "Unauthorized"})),
             ))
+        }
+    }
+
+    async fn handle_exec_receipt(
+        &self,
+        is_running: bool,
+        started_ms: i64,
+        code: String,
+        cell_workdir: PathBuf,
+        recorder: Arc<codex_code_mode::receipts::ReceiptRecorder>,
+        outcome: &mekugi_transport::box_client::ExecOutcome,
+    ) {
+        if is_running {
+            let mut pending = PendingCellReceipt {
+                started_ms,
+                code,
+                workdir: cell_workdir,
+                recorder,
+                output: String::new(),
+            };
+            let text = outcome.text.clone();
+            let figures = outcome.figures.clone();
+            let pending = tokio::task::spawn_blocking(move || {
+                pending.append_chunk(&text, &figures);
+                pending
+            })
+            .await
+            .ok();
+            if let Some(pending) = pending {
+                self.pending_receipts
+                    .lock()
+                    .await
+                    .insert(outcome.cell_id.clone(), pending);
+            }
+        } else {
+            let finished_ms = now_unix_ms();
+            let text = outcome.text.clone();
+            let error_text = outcome.error_text.clone().unwrap_or_default();
+            let figures = outcome.figures.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                record_exec_history(
+                    started_ms,
+                    finished_ms,
+                    &code,
+                    &text,
+                    &error_text,
+                    &figures,
+                    recorder.as_ref(),
+                    &cell_workdir,
+                );
+            })
+            .await;
         }
     }
 
@@ -117,6 +170,10 @@ impl DevboxBackend for AppState {
             },
         );
         write_active_cells_snapshot(&self.active_cells_meta).await;
+        let cell_workdir = workdir_override
+            .clone()
+            .unwrap_or_else(|| self.client.workdir().to_path_buf());
+        let recorder = Arc::new(codex_code_mode::receipts::ReceiptRecorder::new());
         let outcome = match self
             .client
             .execute(
@@ -124,6 +181,7 @@ impl DevboxBackend for AppState {
                 Some(req.yield_time_ms),
                 (req.max_output_tokens > 0).then_some(req.max_output_tokens),
                 workdir_override,
+                Some(recorder.clone()),
             )
             .await
         {
@@ -134,10 +192,12 @@ impl DevboxBackend for AppState {
                 return Err(Status::internal(e));
             }
         };
+        let is_running = matches!(outcome.status.as_str(), "running" | "yielded")
+            && !outcome.cell_id.is_empty();
         {
             let mut guard = self.active_cells_meta.lock().await;
             guard.remove(&pending_key);
-            if matches!(outcome.status.as_str(), "running" | "yielded") && !outcome.cell_id.is_empty() {
+            if is_running {
                 guard.insert(
                     outcome.cell_id.clone(),
                     ActiveCellMeta {
@@ -151,14 +211,15 @@ impl DevboxBackend for AppState {
             }
         }
         write_active_cells_snapshot(&self.active_cells_meta).await;
-        record_exec_history(
+        self.handle_exec_receipt(
+            is_running,
             started_ms,
-            now_unix_ms(),
-            &req.code,
-            &outcome.text,
-            outcome.error_text.as_deref().unwrap_or(""),
-            &outcome.figures,
-        );
+            req.code,
+            cell_workdir,
+            recorder,
+            &outcome,
+        )
+        .await;
         Ok(pb::ExecResponse {
             cell_id: outcome.cell_id,
             status: outcome.status,
@@ -250,6 +311,10 @@ impl DevboxBackend for AppState {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| self.client.workdir().display().to_string());
+        let cell_workdir = workdir_override
+            .clone()
+            .unwrap_or_else(|| self.client.workdir().to_path_buf());
+        let recorder = Arc::new(codex_code_mode::receipts::ReceiptRecorder::new());
         let started_ms = now_unix_ms();
         let outcome = self
             .client
@@ -260,10 +325,13 @@ impl DevboxBackend for AppState {
                 start.extra_tools,
                 Some(handler),
                 workdir_override,
+                Some(recorder.clone()),
             )
             .await
             .map_err(Status::internal)?;
-        if matches!(outcome.status.as_str(), "running" | "yielded") && !outcome.cell_id.is_empty() {
+        let is_running = matches!(outcome.status.as_str(), "running" | "yielded")
+            && !outcome.cell_id.is_empty();
+        if is_running {
             self.active_cells_meta.lock().await.insert(
                 outcome.cell_id.clone(),
                 ActiveCellMeta {
@@ -276,14 +344,15 @@ impl DevboxBackend for AppState {
             );
             write_active_cells_snapshot(&self.active_cells_meta).await;
         }
-        record_exec_history(
+        self.handle_exec_receipt(
+            is_running,
             started_ms,
-            now_unix_ms(),
-            &start.code,
-            &outcome.text,
-            outcome.error_text.as_deref().unwrap_or(""),
-            &outcome.figures,
-        );
+            start.code,
+            cell_workdir,
+            recorder,
+            &outcome,
+        )
+        .await;
         let _ = outbound
             .send(Ok(pb::ExecStreamServerMsg {
                 msg: Some(pb::exec_stream_server_msg::Msg::FinalResponse(
@@ -318,10 +387,42 @@ impl DevboxBackend for AppState {
             )
             .await
             .map_err(Status::internal)?;
-        let _ = store_local_figures(&outcome.figures);
-        if !matches!(outcome.status.as_str(), "running" | "yielded") {
+        if matches!(outcome.status.as_str(), "running" | "yielded") {
+            let pending = self.pending_receipts.lock().await.remove(&req.cell_id);
+            if let Some(mut pending) = pending {
+                let text = outcome.text.clone();
+                let figures = outcome.figures.clone();
+                if let Ok(pending) = tokio::task::spawn_blocking(move || {
+                    pending.append_chunk(&text, &figures);
+                    pending
+                })
+                .await
+                {
+                    self.pending_receipts
+                        .lock()
+                        .await
+                        .insert(req.cell_id.clone(), pending);
+                }
+            } else {
+                let _ = store_local_figures(&outcome.figures);
+            }
+        } else {
             self.active_cells_meta.lock().await.remove(&req.cell_id);
             write_active_cells_snapshot(&self.active_cells_meta).await;
+            let pending = self.pending_receipts.lock().await.remove(&req.cell_id);
+            if let Some(mut pending) = pending {
+                let finished_ms = now_unix_ms();
+                let text = outcome.text.clone();
+                let error_text = outcome.error_text.clone().unwrap_or_default();
+                let figures = outcome.figures.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    pending.append_chunk(&text, &figures);
+                    pending.finalize(finished_ms, &error_text);
+                })
+                .await;
+            } else {
+                let _ = store_local_figures(&outcome.figures);
+            }
         }
         Ok(pb::WaitResponse {
             cell_id: outcome.cell_id,
@@ -419,6 +520,7 @@ async fn http_exec(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
+            None,
         )
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))))?;
@@ -570,8 +672,13 @@ async fn main() {
     }
 
     let active_cells_meta = Arc::new(Mutex::new(HashMap::new()));
+    let pending_receipts = Arc::new(Mutex::new(HashMap::new()));
     write_active_cells_snapshot(&active_cells_meta).await;
-    let _control_socket = spawn_local_control_socket(client.clone(), active_cells_meta.clone());
+    let _control_socket = spawn_local_control_socket(
+        client.clone(),
+        active_cells_meta.clone(),
+        pending_receipts.clone(),
+    );
     let state = Arc::new(AppState {
         client: client.clone(),
         expected_token: expected_token.clone(),
@@ -579,6 +686,7 @@ async fn main() {
         os: env::consts::OS.to_owned(),
         arch: env::consts::ARCH.to_owned(),
         active_cells_meta,
+        pending_receipts,
     });
 
     let grpc_server = if !grpc_listen.trim().is_empty() {
