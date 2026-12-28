@@ -252,13 +252,13 @@ Script running with cell ID cell-77".into(),
         let cluster = Arc::new(ClusterManager::new(cfg, None).unwrap());
 
         // Warm up the single HTTP/2 channel on alpha.
-        let warm = cluster.exec(None, "FAST".into(), 5000, 1000).await.unwrap();
+        let warm = cluster.exec(None, "FAST".into(), 5000, 1000, None).await.unwrap();
         assert_eq!(warm.text, "fast-done:alpha");
 
         // Fire a 350ms slow RPC and a fast RPC concurrently on the SAME single HTTP/2 channel.
         let c1 = cluster.clone();
         let slow_handle = tokio::spawn(async move {
-            c1.exec(Some("alpha"), "SLOW".into(), 5000, 1000)
+            c1.exec(Some("alpha"), "SLOW".into(), 5000, 1000, None)
                 .await
                 .unwrap()
         });
@@ -266,7 +266,7 @@ Script running with cell ID cell-77".into(),
 
         let fast_start = Instant::now();
         let fast = cluster
-            .exec(Some("alpha"), "FAST".into(), 5000, 1000)
+            .exec(Some("alpha"), "FAST".into(), 5000, 1000, None)
             .await
             .unwrap();
         let fast_elapsed = fast_start.elapsed();
@@ -281,7 +281,7 @@ Script running with cell ID cell-77".into(),
 
         // Yield on beta -> namespaced cell_id -> wait routes automatically without passing box.
         let yielded = cluster
-            .exec(Some("beta"), "YIELD".into(), 5000, 1000)
+            .exec(Some("beta"), "YIELD".into(), 5000, 1000, None)
             .await
             .unwrap();
         assert_eq!(yielded.cell_id, "beta:cell-77");
@@ -328,7 +328,7 @@ Script running with cell ID cell-77".into(),
         .unwrap();
         let cluster = ClusterManager::new(cfg, None).unwrap();
         let err = cluster
-            .exec(None, "FAST".into(), 5000, 1000)
+            .exec(None, "FAST".into(), 5000, 1000, None)
             .await
             .unwrap_err();
         assert!(

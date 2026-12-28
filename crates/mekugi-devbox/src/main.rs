@@ -100,7 +100,16 @@ impl DevboxBackend for AppState {
         let started_ms = now_unix_ms();
         let pending_key = format!("in-flight-{}", uuid::Uuid::new_v4());
         let cmd_summary = extract_command_summary(&req.code);
-        let workdir_str = self.client.workdir().display().to_string();
+        let workdir_override = req
+            .workdir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let workdir_str = workdir_override
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| self.client.workdir().display().to_string());
         self.active_cells_meta.lock().await.insert(
             pending_key.clone(),
             ActiveCellMeta {
@@ -118,6 +127,7 @@ impl DevboxBackend for AppState {
                 &req.code,
                 Some(req.yield_time_ms),
                 (req.max_output_tokens > 0).then_some(req.max_output_tokens),
+                workdir_override,
             )
             .await
         {
@@ -231,6 +241,16 @@ impl DevboxBackend for AppState {
                 })
             });
 
+        let workdir_override = start
+            .workdir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let stream_workdir_str = workdir_override
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| self.client.workdir().display().to_string());
         let started_ms = now_unix_ms();
         let outcome = self
             .client
@@ -240,6 +260,7 @@ impl DevboxBackend for AppState {
                 (start.max_output_tokens > 0).then_some(start.max_output_tokens),
                 start.extra_tools,
                 Some(handler),
+                workdir_override,
             )
             .await
             .map_err(Status::internal);
@@ -257,7 +278,7 @@ impl DevboxBackend for AppState {
                 ActiveCellMeta {
                     cell_id: outcome.cell_id.clone(),
                     command: extract_command_summary(&start.code),
-                    workdir: self.client.workdir().display().to_string(),
+                    workdir: stream_workdir_str,
                     started_ms,
                     stoppable: true,
                 },
@@ -367,6 +388,7 @@ struct HttpExecReq {
     code: String,
     yield_time_ms: Option<u32>,
     max_output_tokens: Option<u32>,
+    workdir: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -402,7 +424,16 @@ async fn http_exec(
     }
     let outcome = state
         .client
-        .execute(&body.code, body.yield_time_ms, body.max_output_tokens)
+        .execute(
+            &body.code,
+            body.yield_time_ms,
+            body.max_output_tokens,
+            body.workdir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+        )
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))))?;
     Ok(Json(serde_json::to_value(outcome).unwrap_or_default()))

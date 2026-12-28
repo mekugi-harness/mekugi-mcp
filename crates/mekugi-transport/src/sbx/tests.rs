@@ -440,6 +440,7 @@ async fn test_sbx_lifecycle_monitor_and_exec_stream_delegation() {
             "text(await sbx.create({ name: 'dev-sbx', image: 'docker.io/yusing/mekugi-dev:latest', size: 'medium' }));".into(),
             5000,
             2000,
+            None,
         )
         .await
         .unwrap();

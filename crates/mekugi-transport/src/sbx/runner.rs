@@ -211,6 +211,7 @@ pub struct SbxSandboxSession {
     session_lock: Mutex<()>,
     active_cells: Arc<Mutex<HashSet<String>>>,
     process_sessions: Arc<Mutex<HashMap<i64, TrackedProcess>>>,
+    execution_workdirs: Arc<Mutex<HashMap<String, String>>>,
     next_proc_id: Arc<AtomicI64>,
     nested_tools: Vec<cm_pb::ToolDefinition>,
 }
@@ -250,6 +251,7 @@ impl SbxSandboxSession {
             session_lock: Mutex::new(()),
             active_cells: Arc::new(Mutex::new(HashSet::new())),
             process_sessions: Arc::new(Mutex::new(HashMap::new())),
+            execution_workdirs: Arc::new(Mutex::new(HashMap::new())),
             next_proc_id: Arc::new(AtomicI64::new(1)),
             nested_tools: build_sandbox_tool_definitions(),
         }
@@ -403,6 +405,7 @@ impl SbxSandboxSession {
         let disp_c = self.sbx_dispatcher.clone();
         let ch_c = channel.clone();
         let proc_map = self.process_sessions.clone();
+        let workdirs_map = self.execution_workdirs.clone();
         let next_pid = self.next_proc_id.clone();
         let rec_lock = self.record.clone();
         let state_for_sub = self.state.clone();
@@ -420,8 +423,9 @@ impl SbxSandboxSession {
                 let proc_t = proc_map.clone();
                 let pid_t = next_pid.clone();
                 let rec_t = rec_lock.read().await.clone();
+                let wd_t = workdirs_map.lock().await.get(&call.execution_id).cloned();
                 tokio::spawn(async move {
-                    handle_sandbox_tool_call(call, rec_t, client_t, disp_t, proc_t, pid_t, ch_t)
+                    handle_sandbox_tool_call(call, rec_t, client_t, disp_t, proc_t, pid_t, wd_t, ch_t)
                         .await;
                 });
             }
@@ -451,6 +455,7 @@ impl SbxSandboxSession {
         code: String,
         yield_time_ms: u32,
         max_output_tokens: u32,
+        workdir: Option<String>,
     ) -> Result<ExecOutcome, String> {
         let rec = self.record.read().await.clone();
         if rec.core.status != "running" {
@@ -476,10 +481,17 @@ impl SbxSandboxSession {
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
 
+        let execution_id = format!("sbx-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        if let Some(wd) = workdir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.execution_workdirs
+                .lock()
+                .await
+                .insert(execution_id.clone(), wd.to_owned());
+        }
         let mut stream = client
             .execute(cm_pb::ExecuteRequest {
                 session_id,
-                execution_id: format!("sbx-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                execution_id: execution_id.clone(),
                 tool_call_id: format!("call-{}", &Uuid::new_v4().simple().to_string()[..12]),
                 source: effective_code,
                 enabled_tools: if reuse_catalog {
@@ -522,6 +534,7 @@ impl SbxSandboxSession {
             "completed" | "terminated" | "missing"
         ) {
             self.active_cells.lock().await.remove(&formatted.cell_id);
+            self.execution_workdirs.lock().await.remove(&execution_id);
         }
         Ok(formatted)
     }
@@ -819,6 +832,7 @@ async fn handle_sandbox_tool_call(
     sbx_dispatcher: SbxCallDispatcher,
     process_sessions: Arc<Mutex<HashMap<i64, TrackedProcess>>>,
     next_proc_id: Arc<AtomicI64>,
+    default_workdir: Option<String>,
     channel: Channel,
 ) {
     let tool_name = call
@@ -884,7 +898,15 @@ async fn handle_sandbox_tool_call(
 
     let result: Result<String, String> = match tool_name {
         "exec_command" => {
-            run_sandbox_exec_command(&client, &rec, &args, &process_sessions, &next_proc_id).await
+            run_sandbox_exec_command(
+                &client,
+                &rec,
+                &args,
+                default_workdir.as_deref(),
+                &process_sessions,
+                &next_proc_id,
+            )
+            .await
         }
         "write_stdin" => run_sandbox_write_stdin(&client, &rec, &args, &process_sessions).await,
         "apply_patch" => run_sandbox_apply_patch(&client, &rec, &args).await,
@@ -922,13 +944,15 @@ async fn run_sandbox_exec_command(
     client: &SbxClient,
     rec: &SandboxRecord,
     args: &Value,
+    default_workdir: Option<&str>,
     process_sessions: &Arc<Mutex<HashMap<i64, TrackedProcess>>>,
     next_proc_id: &Arc<AtomicI64>,
 ) -> Result<String, String> {
     let workdir = args
         .get("workdir")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or(default_workdir);
     let env: BTreeMap<String, String> = args
         .get("env")
         .and_then(Value::as_object)

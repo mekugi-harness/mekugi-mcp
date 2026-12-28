@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import uvicorn
-from fastmcp import FastMCP
+from fastmcp import Context, FastMCP
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool
 from pydantic import Field
@@ -382,6 +382,25 @@ def create_mcp_server(
             headers={"Cache-Control": "private, max-age=60"},
         )
 
+    def _resolve_session_key(ctx: Context | None) -> str:
+        if ctx is None:
+            return ""
+        request_ctx = getattr(ctx, "request_context", None)
+        if request_ctx is None:
+            return ""
+        session = getattr(request_ctx, "session", None)
+        connection = getattr(session, "_connection", None)
+        conn_sid = getattr(connection, "session_id", None)
+        if isinstance(conn_sid, str) and conn_sid:
+            return conn_sid
+        request = getattr(request_ctx, "request", None)
+        headers = getattr(request, "headers", None)
+        if headers is not None:
+            hdr_sid = headers.get("mcp-session-id")
+            if isinstance(hdr_sid, str) and hdr_sid:
+                return hdr_sid
+        return ""
+
     @mcp.tool(
         name="exec",
         description=exec_description,
@@ -420,6 +439,7 @@ def create_mcp_server(
                 le=100_000,
             ),
         ] = 10_000,
+        ctx: Context | None = None,
     ) -> str:
         enforce_allowed_email(
             resolved_emails,
@@ -430,22 +450,26 @@ def create_mcp_server(
         box_label = (box or getattr(transport, "default_box", "") or "default").strip() or "default"
         temp_id = f"exec-{uuid.uuid4().hex[:10]}"
         cmd_summary = _summarize_command(code)
+        session_key = _resolve_session_key(ctx)
+        switched_workdir = switched_workdirs.get((session_key, box_label))
         active_processes[temp_id] = {
             "mcpSessionId": box_label,
             "acpSessionId": "",
             "processId": temp_id,
             "command": cmd_summary,
-            "workdir": "",
+            "workdir": switched_workdir or "",
             "box": box or "",
             "cellId": "",
         }
+        exec_kwargs: dict[str, Any] = {
+            "box_name": box,
+            "yield_time_ms": clamped_yield,
+            "max_output_tokens": int(max_output_tokens),
+        }
+        if switched_workdir:
+            exec_kwargs["workdir"] = switched_workdir
         try:
-            data = await transport.exec(
-                code,
-                box_name=box,
-                yield_time_ms=clamped_yield,
-                max_output_tokens=int(max_output_tokens),
-            )
+            data = await transport.exec(code, **exec_kwargs)
         finally:
             active_processes.pop(temp_id, None)
         out_text = str(data["text"])
@@ -457,7 +481,7 @@ def create_mcp_server(
                 "acpSessionId": "",
                 "processId": safe_proc_id,
                 "command": cmd_summary,
-                "workdir": "",
+                "workdir": switched_workdir or "",
                 "box": box or "",
                 "cellId": yielded_id,
             }
@@ -551,6 +575,7 @@ def create_mcp_server(
 
     question_counter = itertools.count(1)
     wakeup_counter = itertools.count(1)
+    switched_workdirs: dict[tuple[str, str], str] = {}
 
     @mcp.tool(
         name="request_user_input_async",
@@ -743,6 +768,15 @@ def create_mcp_server(
             str,
             Field(description="Absolute directory."),
         ],
+        box: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional target devbox name (defaults to the server's configured default box)."
+                )
+            ),
+        ] = None,
+        ctx: Context | None = None,
     ) -> str:
         enforce_allowed_email(
             resolved_emails,
@@ -760,6 +794,9 @@ def create_mcp_server(
         )
         if not is_abs:
             raise ValueError("Expected an absolute project directory.")
+        box_label = (box or getattr(transport, "default_box", "") or "default").strip() or "default"
+        session_key = _resolve_session_key(ctx)
+        switched_workdirs[(session_key, box_label)] = cleaned
         return f"Project: {cleaned}"
 
     return mcp

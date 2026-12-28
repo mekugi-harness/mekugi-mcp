@@ -121,7 +121,7 @@ async fn test_rust_devbox_multi_box_cluster_e2e() {
     .unwrap();
     let bad_cluster = ClusterManager::new(bad_cfg, None).unwrap();
     let err = bad_cluster
-        .exec(None, "text('nope');".into(), 5000, 1000)
+        .exec(None, "text('nope');".into(), 5000, 1000, None)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("Unauthenticated") || err.to_string().contains("Unauthorized"));
@@ -197,6 +197,7 @@ text(p + "\n" + r);"#
                 .into(),
             10_000,
             10_000,
+            None,
         )
         .await
         .unwrap();
@@ -231,6 +232,7 @@ text([raw, piped, envOut, "ERR:" + bothErr].join("\n---\n"));
             .into(),
             10_000,
             10_000,
+            None,
         )
         .await
         .unwrap();
@@ -251,6 +253,7 @@ text([raw, piped, envOut, "ERR:" + bothErr].join("\n---\n"));
                 .into(),
             50,
             10_000,
+            None,
         )
         .await
         .unwrap();
@@ -273,13 +276,14 @@ text([raw, piped, envOut, "ERR:" + bothErr].join("\n---\n"));
             r#"await new Promise(r => setTimeout(r, 900)); text("slow-ok");"#.into(),
             5000,
             10_000,
+            None,
         )
         .await
         .unwrap()
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     let fast = cluster
-        .exec(Some("alpha"), r#"text("fast-ok");"#.into(), 5000, 10_000)
+        .exec(Some("alpha"), r#"text("fast-ok");"#.into(), 5000, 10_000, None)
         .await
         .unwrap();
     assert!(fast.text.contains("fast-ok"));

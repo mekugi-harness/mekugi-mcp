@@ -112,6 +112,7 @@ impl ClusterManager {
         code: String,
         yield_time_ms: u32,
         max_output_tokens: u32,
+        workdir: Option<String>,
     ) -> Result<ExecOutcome, TransportError> {
         let target = box_name
             .map(str::trim)
@@ -126,6 +127,7 @@ impl ClusterManager {
                     prepared,
                     yield_time_ms,
                     max_output_tokens,
+                    workdir,
                     vec![SBX_TOOL_NAME.to_owned()],
                     move |tool_name, args_json| {
                         let sbx_inner = sbx_c.clone();
@@ -140,7 +142,7 @@ impl ClusterManager {
                 )
                 .await?
             } else {
-                node.exec(code, yield_time_ms, max_output_tokens).await?
+                node.exec(code, yield_time_ms, max_output_tokens, workdir).await?
             };
             if !outcome.cell_id.is_empty() {
                 let namespaced = format_cell_id(&node.config.name, &outcome.cell_id);
@@ -156,7 +158,7 @@ impl ClusterManager {
             }
             if sbx.has_box(target).await {
                 let mut outcome = sbx
-                    .exec(target, code, yield_time_ms, max_output_tokens)
+                    .exec(target, code, yield_time_ms, max_output_tokens, workdir)
                     .await?;
                 if !outcome.cell_id.is_empty() {
                     let namespaced = format_cell_id(target, &outcome.cell_id);

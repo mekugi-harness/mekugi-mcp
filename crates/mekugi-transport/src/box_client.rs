@@ -338,6 +338,7 @@ impl BoxNode {
         code: String,
         yield_time_ms: u32,
         max_output_tokens: u32,
+        workdir: Option<String>,
     ) -> Result<ExecOutcome, TransportError> {
         let clamped_yield = yield_time_ms.min(self.max_yield_time_ms);
         let timeout = Duration::from_millis((u64::from(clamped_yield) + 12_000).max(15_000));
@@ -350,6 +351,7 @@ impl BoxNode {
                         code,
                         yield_time_ms: clamped_yield,
                         max_output_tokens,
+                        workdir,
                     },
                     timeout,
                 );
@@ -377,6 +379,7 @@ impl BoxNode {
                         "code": code,
                         "yield_time_ms": clamped_yield,
                         "max_output_tokens": max_output_tokens,
+                        "workdir": workdir,
                     }))
                     .send()
                     .await
@@ -752,6 +755,7 @@ impl BoxNode {
         code: String,
         yield_time_ms: u32,
         max_output_tokens: u32,
+        workdir: Option<String>,
         extra_tools: Vec<String>,
         callback: F,
     ) -> Result<ExecOutcome, TransportError>
@@ -760,7 +764,7 @@ impl BoxNode {
         Fut: std::future::Future<Output = Result<Vec<u8>, String>> + Send + 'static,
     {
         let BoxTransport::Grpc(pool) = &self.transport else {
-            return self.exec(code, yield_time_ms, max_output_tokens).await;
+            return self.exec(code, yield_time_ms, max_output_tokens, workdir).await;
         };
 
         let clamped_yield = yield_time_ms.min(self.max_yield_time_ms);
@@ -773,6 +777,7 @@ impl BoxNode {
                 yield_time_ms: clamped_yield,
                 max_output_tokens,
                 extra_tools,
+                workdir: workdir.clone(),
             })),
         };
         let _ = tx.send(start_msg).await;
@@ -789,7 +794,7 @@ impl BoxNode {
         let mut inbound = match tokio::time::timeout(timeout, client.exec_stream(req)).await {
             Ok(Ok(resp)) => resp.into_inner(),
             Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => {
-                return self.exec(code, yield_time_ms, max_output_tokens).await;
+                return self.exec(code, yield_time_ms, max_output_tokens, workdir).await;
             }
             Ok(Err(status)) => {
                 return Err(TransportError::Grpc {
@@ -810,7 +815,7 @@ impl BoxNode {
         while let Some(msg) = match tokio::time::timeout_at(deadline, inbound.message()).await {
             Ok(Ok(m)) => m,
             Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => {
-                return self.exec(code, yield_time_ms, max_output_tokens).await;
+                return self.exec(code, yield_time_ms, max_output_tokens, workdir).await;
             }
             Ok(Err(status)) => {
                 return Err(TransportError::Grpc {

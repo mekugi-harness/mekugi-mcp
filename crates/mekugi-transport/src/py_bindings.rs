@@ -173,7 +173,7 @@ impl PyClusterTransport {
         self.manager.sbx_enabled()
     }
 
-    #[pyo3(signature = (code, box_name=None, yield_time_ms=10_000, max_output_tokens=10_000))]
+    #[pyo3(signature = (code, box_name=None, yield_time_ms=10_000, max_output_tokens=10_000, workdir=None))]
     fn exec<'py>(
         &self,
         py: Python<'py>,
@@ -181,11 +181,12 @@ impl PyClusterTransport {
         box_name: Option<String>,
         yield_time_ms: u32,
         max_output_tokens: u32,
+        workdir: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let mgr = self.manager.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let outcome = mgr
-                .exec(box_name.as_deref(), code, yield_time_ms, max_output_tokens)
+                .exec(box_name.as_deref(), code, yield_time_ms, max_output_tokens, workdir)
                 .await
                 .map_err(map_transport_err)?;
             Python::with_gil(|py| outcome_to_py(py, outcome))

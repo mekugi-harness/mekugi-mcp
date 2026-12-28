@@ -363,6 +363,7 @@ pub struct CodeModeHostClient {
     cancelled_invocations: Arc<Mutex<HashSet<String>>>,
     fs_write_assembler: Arc<Mutex<FsWriteAssembler>>,
     delegated_handlers: Arc<Mutex<HashMap<String, DelegatedToolHandler>>>,
+    execution_workdirs: Arc<Mutex<HashMap<String, PathBuf>>>,
     cell_execution_ids: Arc<Mutex<HashMap<String, String>>>,
     cell_stream_guards: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
     session_lock: Mutex<()>,
@@ -398,6 +399,7 @@ impl CodeModeHostClient {
             cancelled_invocations: Arc::new(Mutex::new(HashSet::new())),
             fs_write_assembler: Arc::new(Mutex::new(FsWriteAssembler::default())),
             delegated_handlers: Arc::new(Mutex::new(HashMap::new())),
+            execution_workdirs: Arc::new(Mutex::new(HashMap::new())),
             cell_execution_ids: Arc::new(Mutex::new(HashMap::new())),
             cell_stream_guards: Arc::new(Mutex::new(HashMap::new())),
             session_lock: Mutex::new(()),
@@ -425,6 +427,7 @@ impl CodeModeHostClient {
     async fn cleanup_cell_delegation(&self, cell_id: &str) {
         if let Some(exec_id) = self.cell_execution_ids.lock().await.remove(cell_id) {
             self.delegated_handlers.lock().await.remove(&exec_id);
+            self.execution_workdirs.lock().await.remove(&exec_id);
         }
         if let Some(guard) = self.cell_stream_guards.lock().await.remove(cell_id) {
             guard.abort();
@@ -501,6 +504,7 @@ impl CodeModeHostClient {
         let cells_for_session = self.active_cells.clone();
         let cell_execs_for_session = self.cell_execution_ids.clone();
         let delegated_for_session = self.delegated_handlers.clone();
+        let workdirs_for_session = self.execution_workdirs.clone();
         let guards_for_session = self.cell_stream_guards.clone();
         let inflight_for_session = self.inflight_calls.clone();
         let cancelled_for_session = self.cancelled_invocations.clone();
@@ -556,6 +560,7 @@ impl CodeModeHostClient {
                                 cell_execs_for_session.lock().await.remove(&closed.cell_id)
                             {
                                 delegated_for_session.lock().await.remove(&exec_id);
+                                workdirs_for_session.lock().await.remove(&exec_id);
                             }
                             if let Some(guard) =
                                 guards_for_session.lock().await.remove(&closed.cell_id)
@@ -645,6 +650,7 @@ impl CodeModeHostClient {
         let cancelled_map = self.cancelled_invocations.clone();
         let fs_asm_for_sub = self.fs_write_assembler.clone();
         let delegated_map = self.delegated_handlers.clone();
+        let workdirs_map = self.execution_workdirs.clone();
         let state_for_sub = self.state.clone();
         let cells_for_sub = self.active_cells.clone();
         let sub_session_id = session_id.clone();
@@ -690,7 +696,12 @@ impl CodeModeHostClient {
                     continue;
                 }
                 let pm_c = pm.clone();
-                let wd_c = workdir.clone();
+                let wd_c = workdirs_map
+                    .lock()
+                    .await
+                    .get(&call.execution_id)
+                    .cloned()
+                    .unwrap_or_else(|| workdir.clone());
                 let ch_c = ch_for_tools.clone();
                 let inflight_c = inflight_map.clone();
                 let delegated_c = delegated_map.clone();
@@ -758,9 +769,17 @@ impl CodeModeHostClient {
         code: &str,
         yield_time_ms: Option<u32>,
         max_output_tokens: Option<u32>,
+        workdir_override: Option<PathBuf>,
     ) -> Result<FormattedOutcome, String> {
-        self.execute_with_extra_tools(code, yield_time_ms, max_output_tokens, Vec::new(), None)
-            .await
+        self.execute_with_extra_tools(
+            code,
+            yield_time_ms,
+            max_output_tokens,
+            Vec::new(),
+            None,
+            workdir_override,
+        )
+        .await
     }
 
     pub async fn execute_with_extra_tools(
@@ -770,6 +789,7 @@ impl CodeModeHostClient {
         max_output_tokens: Option<u32>,
         extra_tools: Vec<String>,
         delegated_handler: Option<DelegatedToolHandler>,
+        workdir_override: Option<PathBuf>,
     ) -> Result<FormattedOutcome, String> {
         let parsed = parse_exec_source(code).map_err(|e| e.to_string())?;
         let effective_yield_ms = parsed
@@ -830,6 +850,12 @@ impl CodeModeHostClient {
                     .lock()
                     .await
                     .insert(execution_id.clone(), handler.clone());
+            }
+            if let Some(wd) = &workdir_override {
+                self.execution_workdirs
+                    .lock()
+                    .await
+                    .insert(execution_id.clone(), wd.clone());
             }
 
             let request = cm_pb::ExecuteRequest {
@@ -892,6 +918,7 @@ impl CodeModeHostClient {
 
                     if let Some(status) = stream_err {
                         self.delegated_handlers.lock().await.remove(&execution_id);
+                        self.execution_workdirs.lock().await.remove(&execution_id);
                         if let Some(cid) = started_cell_id {
                             self.cleanup_cell_delegation(&cid).await;
                         }
@@ -920,8 +947,9 @@ impl CodeModeHostClient {
                     if is_terminal {
                         self.active_cells.lock().await.remove(&formatted.cell_id);
                         self.delegated_handlers.lock().await.remove(&execution_id);
+                        self.execution_workdirs.lock().await.remove(&execution_id);
                         self.cleanup_cell_delegation(&formatted.cell_id).await;
-                    } else if delegated_handler.is_some() && !formatted.cell_id.is_empty() {
+                    } else if (delegated_handler.is_some() || workdir_override.is_some()) && !formatted.cell_id.is_empty() {
                         self.cell_execution_ids
                             .lock()
                             .await
@@ -931,6 +959,7 @@ impl CodeModeHostClient {
                 }
                 Err(status) => {
                     self.delegated_handlers.lock().await.remove(&execution_id);
+                    self.execution_workdirs.lock().await.remove(&execution_id);
                     if attempt == 0
                         && matches!(
                             status.code(),
@@ -1032,6 +1061,7 @@ impl CodeModeHostClient {
         }
         self.cell_execution_ids.lock().await.clear();
         self.delegated_handlers.lock().await.clear();
+        self.execution_workdirs.lock().await.clear();
         for (_, g) in self.cell_stream_guards.lock().await.drain() {
             g.abort();
         }
@@ -1147,7 +1177,12 @@ async fn handle_nested_tool_call(
     let result: Result<String, String> = match tool_name {
         "exec_command" => {
             match parse_exec_command_args(&args) {
-                Ok(options) => pm.exec_command(options).await,
+                Ok(mut options) => {
+                    if options.workdir.is_none() {
+                        options.workdir = Some(workdir.to_string_lossy().into_owned());
+                    }
+                    pm.exec_command(options).await
+                }
                 Err(msg) => {
                     complete_failed(channel, call.session_id, call.invocation_id, msg).await;
                     return;

@@ -17,6 +17,7 @@ message ExecRequest {
   string code = 1;
   uint32 yield_time_ms = 2;
   uint32 max_output_tokens = 3;
+  optional string workdir = 4;
 }
 
 message ExecResponse {
@@ -33,6 +34,7 @@ message ExecStreamStart {
   uint32 yield_time_ms = 2;
   uint32 max_output_tokens = 3;
   repeated string extra_tools = 4;
+  optional string workdir = 5;
 }
 
 message ToolCallReply {

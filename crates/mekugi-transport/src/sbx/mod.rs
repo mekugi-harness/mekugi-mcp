@@ -297,6 +297,7 @@ impl SbxManager {
         code: String,
         yield_time_ms: u32,
         max_output_tokens: u32,
+        workdir: Option<String>,
     ) -> Result<ExecOutcome, TransportError> {
         let session = {
             let reg = self.registry.read().await;
@@ -308,7 +309,7 @@ impl SbxManager {
         })?;
 
         session
-            .exec(box_name, code, yield_time_ms, max_output_tokens)
+            .exec(box_name, code, yield_time_ms, max_output_tokens, workdir)
             .await
             .map_err(|message| TransportError::Remote {
                 box_name: box_name.to_owned(),

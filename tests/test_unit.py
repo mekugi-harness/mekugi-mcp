@@ -468,6 +468,7 @@ async def test_async_user_tools_validate_and_return_ids() -> None:
 @pytest.mark.asyncio
 async def test_schedule_wakeup_and_switch_project_tools() -> None:
     from datetime import UTC, datetime, timedelta
+
     from fastmcp.exceptions import ToolError
 
     mcp = create_mcp_server(devbox_url="grpc://127.0.0.1:50052", use_env_auth=False)
@@ -506,6 +507,37 @@ async def test_schedule_wakeup_and_switch_project_tools() -> None:
         for bad_cwd in ("", "relative/path", "   "):
             with pytest.raises(ToolError):
                 await client.call_tool("switch_project", {"cwd": bad_cwd})
+
+    class RecordingTransport:
+        default_box = "arch-dev"
+        calls: list[dict[str, object]] = []
+
+        async def exec(
+            self,
+            code: str,
+            *,
+            box_name=None,
+            yield_time_ms=10_000,
+            max_output_tokens=10_000,
+            workdir=None,
+        ):
+            self.calls.append({"code": code, "box_name": box_name, "workdir": workdir})
+            return {"text": "ok", "figures": []}
+
+        async def wait(self, *args, **kwargs):
+            return {"text": "ok", "figures": []}
+
+        async def list_boxes(self):
+            return []
+
+    rec = RecordingTransport()
+    mcp2 = create_mcp_server(cluster_transport=rec, use_env_auth=False)
+    async with Client(mcp2) as client2:
+        await client2.call_tool("exec", {"code": "text(1);"}, raise_on_error=True)
+        assert rec.calls[-1]["workdir"] is None
+        await client2.call_tool("switch_project", {"cwd": "/srv/next-project"})
+        await client2.call_tool("exec", {"code": "text(2);"}, raise_on_error=True)
+        assert rec.calls[-1]["workdir"] == "/srv/next-project"
 
 
 @pytest.mark.asyncio
