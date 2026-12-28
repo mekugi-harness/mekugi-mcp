@@ -471,10 +471,12 @@ Output:
             ));
         }
 
-        if !chars.is_empty() {
-            let tx = managed.handle.writer_sender();
-            let _ = tx.send(chars.as_bytes().to_vec()).await;
+        if chars.is_empty() {
+            return Err("Send nonempty chars or use wait_command for completion.".into());
         }
+
+        let tx = managed.handle.writer_sender();
+        let _ = tx.send(chars.as_bytes().to_vec()).await;
 
         let wait_ms = yield_time_ms.unwrap_or(250).min(MAX_SHELL_YIELD_TIME_MS);
 
@@ -989,6 +991,18 @@ mod tests {
         assert!(any_out.contains("fast-done"), "any_out={any_out}");
         assert!(any_out.contains("Process exited with code 0"), "any_out={any_out}");
         assert!(any_out.contains(&format!("Process running with session ID {sid_slow}")));
+
+        // Empty chars without terminate must be rejected in favor of wait_command
+        // while keeping the running session intact.
+        let poll_err = mgr
+            .write_stdin(sid_slow, "", Some(100), None, false)
+            .await
+            .unwrap_err();
+        assert!(
+            poll_err.contains("wait_command"),
+            "expected wait_command hint, got: {poll_err}"
+        );
+        assert_eq!(mgr.active_session_count().await, 1);
 
         // Terminate the still-running slow session cleanly via write_stdin(terminate=true).
         let term_out = mgr

@@ -14,6 +14,7 @@ from mekugi_mcp._transport import format_cell_id, parse_cell_route
 from mekugi_mcp.auth import build_google_auth_provider, enforce_allowed_email, parse_allowed_emails
 from mekugi_mcp.code_mode_docs import (
     EXEC_TOOL_DESCRIPTION,
+    WAIT_TOOL_DESCRIPTION,
     ExtractedCodeModeDocs,
     render_tool_descriptions,
 )
@@ -396,6 +397,7 @@ def test_exec_tool_docs_match_mekugi_code_mode_contract() -> None:
         for token in (
             "tools.wait_command(",
             "terminate?: boolean",
+            "use `wait_command` instead",
             "mfinspect",
             "mcat",
             "msymbol",
@@ -405,6 +407,9 @@ def test_exec_tool_docs_match_mekugi_code_mode_contract() -> None:
             "mekugi:figure/",
         ):
             assert token in desc
+        assert "tools.write_stdin({ session_id: number, chars?: string, yield_time_ms?" not in desc
+    assert "tools.wait_command" in WAIT_TOOL_DESCRIPTION
+    assert "poll `tools.write_stdin`" not in WAIT_TOOL_DESCRIPTION
 
 
 @pytest.mark.asyncio

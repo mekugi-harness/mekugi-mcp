@@ -16,9 +16,11 @@ DEFAULT_CELL_YIELD_TIME_MS = 10_000
 MAX_CELL_YIELD_TIME_MS = 45_000
 
 NESTED_TOOL_BULLETS = """- `await tools.exec_command({ cmd: string, workdir?: string, env?: Record<string, string>, shell?: string, login?: boolean, stdin?: string, tty?: boolean, background?: boolean, timeout_ms?: number, yield_time_ms?: number, max_output_tokens?: number } | { argv: [string, ...string[]], workdir?: string, env?: Record<string, string>, stdin?: string, tty?: boolean, yield_time_ms?: number, max_output_tokens?: number }): Promise<string>`
-  (`cmd` and `argv` are mutually exclusive; `argv` spawns directly without a shell, `stdin` writes raw UTF-8 bytes and closes EOF immediately)
+  (runs to exit or hands off once with a `session_id`; `cmd` and `argv` are mutually exclusive; `argv` spawns directly without a shell; `stdin` writes raw UTF-8 bytes and closes EOF immediately; use `wait_command` to synchronize)
 - `await tools.wait_command({ session_ids: number[], wait_mode?: "any" | "all", max_output_tokens?: number }): Promise<string>`
-- `await tools.write_stdin({ session_id: number, chars?: string, yield_time_ms?: number, max_output_tokens?: number, terminate?: boolean }): Promise<string>`
+  (wait for one or more running `exec_command` shell sessions to exit; default `wait_mode: "any"`)
+- `await tools.write_stdin({ session_id: number, chars?: string, max_output_tokens?: number, terminate?: boolean }): Promise<string>`
+  (send nonempty `chars` to an interactive session, or set `terminate: true` to stop it; do not pass empty `chars` to poll, use `wait_command` instead)
 - `await tools.apply_patch(patch: string): Promise<string>` (Codex `*** Begin Patch` ... `*** End Patch` format)
 - `await tools.request_user_input_async({ questions: [{ question, header?, options?: [{ label, description?, recommended?, preview?, preview_figure? }] }], ticket? })`: ask without waiting. Returns `{ids}`. Replies arrive in `<question_answers>`.
 - `await tools.send_message_to_user_async({ message, ticket? })`: message the user mid-turn."""
@@ -106,7 +108,7 @@ EXEC_TOOL_DESCRIPTION = (
 WAIT_TOOL_DESCRIPTION = """Wait on a running `exec` cell, read its next output page, or terminate it.
 - Pass `cell_id` as a string (e.g. `"25"`, not `25`) from a previous `exec` or `wait` response.
 - Set `terminate: true` to stop the running cell.
-- For a running shell `session_id` inside a completed cell, poll `tools.write_stdin` inside `exec` instead (unread output after process exit is retained for 10 minutes)."""
+- For a running shell `session_id` inside a completed cell, use `tools.wait_command` inside `exec` instead (unread output after process exit is retained for 10 minutes)."""
 
 
 @dataclass(frozen=True)

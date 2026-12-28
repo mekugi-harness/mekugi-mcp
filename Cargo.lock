@@ -412,7 +412,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 [[package]]
 name = "codex-async-utils"
 version = "0.180.0"
-source = "git+https://github.com/mekugi-harness/mekugi.git?rev=6a3fbe358517eaf1814cb7fcd5e06159730abda1#6a3fbe358517eaf1814cb7fcd5e06159730abda1"
+source = "git+https://github.com/mekugi-harness/mekugi.git?rev=8de51df4ab492618a4d4afedb7b525e1f29bf1da#8de51df4ab492618a4d4afedb7b525e1f29bf1da"
 dependencies = [
  "rand 0.9.5",
  "tokio",
@@ -422,7 +422,7 @@ dependencies = [
 [[package]]
 name = "codex-code-mode"
 version = "0.180.0"
-source = "git+https://github.com/mekugi-harness/mekugi.git?rev=6a3fbe358517eaf1814cb7fcd5e06159730abda1#6a3fbe358517eaf1814cb7fcd5e06159730abda1"
+source = "git+https://github.com/mekugi-harness/mekugi.git?rev=8de51df4ab492618a4d4afedb7b525e1f29bf1da#8de51df4ab492618a4d4afedb7b525e1f29bf1da"
 dependencies = [
  "base64 0.22.1",
  "codex-code-mode-protocol",
@@ -447,7 +447,7 @@ dependencies = [
 [[package]]
 name = "codex-code-mode-protocol"
 version = "0.180.0"
-source = "git+https://github.com/mekugi-harness/mekugi.git?rev=6a3fbe358517eaf1814cb7fcd5e06159730abda1#6a3fbe358517eaf1814cb7fcd5e06159730abda1"
+source = "git+https://github.com/mekugi-harness/mekugi.git?rev=8de51df4ab492618a4d4afedb7b525e1f29bf1da#8de51df4ab492618a4d4afedb7b525e1f29bf1da"
 dependencies = [
  "base64 0.22.1",
  "codex-protocol",
@@ -472,7 +472,7 @@ dependencies = [
 [[package]]
 name = "codex-execpolicy-rules"
 version = "0.180.0"
-source = "git+https://github.com/mekugi-harness/mekugi.git?rev=6a3fbe358517eaf1814cb7fcd5e06159730abda1#6a3fbe358517eaf1814cb7fcd5e06159730abda1"
+source = "git+https://github.com/mekugi-harness/mekugi.git?rev=8de51df4ab492618a4d4afedb7b525e1f29bf1da#8de51df4ab492618a4d4afedb7b525e1f29bf1da"
 dependencies = [
  "caseless",
  "codex-utils-absolute-path",
@@ -486,7 +486,7 @@ dependencies = [
 [[package]]
 name = "codex-extension-items"
 version = "0.180.0"
-source = "git+https://github.com/mekugi-harness/mekugi.git?rev=6a3fbe358517eaf1814cb7fcd5e06159730abda1#6a3fbe358517eaf1814cb7fcd5e06159730abda1"
+source = "git+https://github.com/mekugi-harness/mekugi.git?rev=8de51df4ab492618a4d4afedb7b525e1f29bf1da#8de51df4ab492618a4d4afedb7b525e1f29bf1da"
 dependencies = [
  "codex-utils-absolute-path",
  "schemars 0.8.22",
@@ -498,7 +498,7 @@ dependencies = [
 [[package]]
 name = "codex-http-client"
 version = "0.180.0"
-source = "git+https://github.com/mekugi-harness/mekugi.git?rev=6a3fbe358517eaf1814cb7fcd5e06159730abda1#6a3fbe358517eaf1814cb7fcd5e06159730abda1"
+source = "git+https://github.com/mekugi-harness/mekugi.git?rev=8de51df4ab492618a4d4afedb7b525e1f29bf1da#8de51df4ab492618a4d4afedb7b525e1f29bf1da"
 dependencies = [
  "bytes",
  "codex-utils-rustls-provider",
@@ -531,7 +531,7 @@ dependencies = [
 [[package]]
 name = "codex-protocol"
 version = "0.180.0"
-source = "git+https://github.com/mekugi-harness/mekugi.git?rev=6a3fbe358517eaf1814cb7fcd5e06159730abda1#6a3fbe358517eaf1814cb7fcd5e06159730abda1"
+source = "git+https://github.com/mekugi-harness/mekugi.git?rev=8de51df4ab492618a4d4afedb7b525e1f29bf1da#8de51df4ab492618a4d4afedb7b525e1f29bf1da"
 dependencies = [
  "chardetng",
  "chrono",
@@ -574,7 +574,7 @@ dependencies = [
 [[package]]
 name = "codex-utils-absolute-path"
 version = "0.180.0"
-source = "git+https://github.com/mekugi-harness/mekugi.git?rev=6a3fbe358517eaf1814cb7fcd5e06159730abda1#6a3fbe358517eaf1814cb7fcd5e06159730abda1"
+source = "git+https://github.com/mekugi-harness/mekugi.git?rev=8de51df4ab492618a4d4afedb7b525e1f29bf1da#8de51df4ab492618a4d4afedb7b525e1f29bf1da"
 dependencies = [
  "codex-workspace-hack",
  "dirs",
@@ -587,7 +587,7 @@ dependencies = [
 [[package]]
 name = "codex-utils-cache"
 version = "0.180.0"
-source = "git+https://github.com/mekugi-harness/mekugi.git?rev=6a3fbe358517eaf1814cb7fcd5e06159730abda1#6a3fbe358517eaf1814cb7fcd5e06159730abda1"
+source = "git+https://github.com/mekugi-harness/mekugi.git?rev=8de51df4ab492618a4d4afedb7b525e1f29bf1da#8de51df4ab492618a4d4afedb7b525e1f29bf1da"
 dependencies = [
  "lru",
  "sha1",
@@ -597,7 +597,7 @@ dependencies = [
 [[package]]
 name = "codex-utils-image"
 version = "0.180.0"
-source = "git+https://github.com/mekugi-harness/mekugi.git?rev=6a3fbe358517eaf1814cb7fcd5e06159730abda1#6a3fbe358517eaf1814cb7fcd5e06159730abda1"
+source = "git+https://github.com/mekugi-harness/mekugi.git?rev=8de51df4ab492618a4d4afedb7b525e1f29bf1da#8de51df4ab492618a4d4afedb7b525e1f29bf1da"
 dependencies = [
  "base64 0.22.1",
  "codex-utils-cache",
@@ -615,7 +615,7 @@ dependencies = [
 [[package]]
 name = "codex-utils-model-facing-id"
 version = "0.180.0"
-source = "git+https://github.com/mekugi-harness/mekugi.git?rev=6a3fbe358517eaf1814cb7fcd5e06159730abda1#6a3fbe358517eaf1814cb7fcd5e06159730abda1"
+source = "git+https://github.com/mekugi-harness/mekugi.git?rev=8de51df4ab492618a4d4afedb7b525e1f29bf1da#8de51df4ab492618a4d4afedb7b525e1f29bf1da"
 dependencies = [
  "blake3",
  "schemars 0.8.22",
@@ -628,7 +628,7 @@ dependencies = [
 [[package]]
 name = "codex-utils-path-uri"
 version = "0.180.0"
-source = "git+https://github.com/mekugi-harness/mekugi.git?rev=6a3fbe358517eaf1814cb7fcd5e06159730abda1#6a3fbe358517eaf1814cb7fcd5e06159730abda1"
+source = "git+https://github.com/mekugi-harness/mekugi.git?rev=8de51df4ab492618a4d4afedb7b525e1f29bf1da#8de51df4ab492618a4d4afedb7b525e1f29bf1da"
 dependencies = [
  "base64 0.22.1",
  "codex-utils-absolute-path",
@@ -643,12 +643,12 @@ dependencies = [
 [[package]]
 name = "codex-utils-process"
 version = "0.180.0"
-source = "git+https://github.com/mekugi-harness/mekugi.git?rev=6a3fbe358517eaf1814cb7fcd5e06159730abda1#6a3fbe358517eaf1814cb7fcd5e06159730abda1"
+source = "git+https://github.com/mekugi-harness/mekugi.git?rev=8de51df4ab492618a4d4afedb7b525e1f29bf1da#8de51df4ab492618a4d4afedb7b525e1f29bf1da"
 
 [[package]]
 name = "codex-utils-pty"
 version = "0.180.0"
-source = "git+https://github.com/mekugi-harness/mekugi.git?rev=6a3fbe358517eaf1814cb7fcd5e06159730abda1#6a3fbe358517eaf1814cb7fcd5e06159730abda1"
+source = "git+https://github.com/mekugi-harness/mekugi.git?rev=8de51df4ab492618a4d4afedb7b525e1f29bf1da#8de51df4ab492618a4d4afedb7b525e1f29bf1da"
 dependencies = [
  "anyhow",
  "filedescriptor",
@@ -665,7 +665,7 @@ dependencies = [
 [[package]]
 name = "codex-utils-redacted-string"
 version = "0.180.0"
-source = "git+https://github.com/mekugi-harness/mekugi.git?rev=6a3fbe358517eaf1814cb7fcd5e06159730abda1#6a3fbe358517eaf1814cb7fcd5e06159730abda1"
+source = "git+https://github.com/mekugi-harness/mekugi.git?rev=8de51df4ab492618a4d4afedb7b525e1f29bf1da#8de51df4ab492618a4d4afedb7b525e1f29bf1da"
 dependencies = [
  "schemars 0.8.22",
  "serde",
@@ -675,7 +675,7 @@ dependencies = [
 [[package]]
 name = "codex-utils-rustls-provider"
 version = "0.180.0"
-source = "git+https://github.com/mekugi-harness/mekugi.git?rev=6a3fbe358517eaf1814cb7fcd5e06159730abda1#6a3fbe358517eaf1814cb7fcd5e06159730abda1"
+source = "git+https://github.com/mekugi-harness/mekugi.git?rev=8de51df4ab492618a4d4afedb7b525e1f29bf1da#8de51df4ab492618a4d4afedb7b525e1f29bf1da"
 dependencies = [
  "rustls",
 ]
@@ -683,7 +683,7 @@ dependencies = [
 [[package]]
 name = "codex-utils-string"
 version = "0.180.0"
-source = "git+https://github.com/mekugi-harness/mekugi.git?rev=6a3fbe358517eaf1814cb7fcd5e06159730abda1#6a3fbe358517eaf1814cb7fcd5e06159730abda1"
+source = "git+https://github.com/mekugi-harness/mekugi.git?rev=8de51df4ab492618a4d4afedb7b525e1f29bf1da#8de51df4ab492618a4d4afedb7b525e1f29bf1da"
 dependencies = [
  "regex-lite",
  "serde",
@@ -693,7 +693,7 @@ dependencies = [
 [[package]]
 name = "codex-workspace-hack"
 version = "0.180.0"
-source = "git+https://github.com/mekugi-harness/mekugi.git?rev=6a3fbe358517eaf1814cb7fcd5e06159730abda1#6a3fbe358517eaf1814cb7fcd5e06159730abda1"
+source = "git+https://github.com/mekugi-harness/mekugi.git?rev=8de51df4ab492618a4d4afedb7b525e1f29bf1da#8de51df4ab492618a4d4afedb7b525e1f29bf1da"
 dependencies = [
  "arrayvec",
  "bstr",

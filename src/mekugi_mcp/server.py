@@ -97,8 +97,9 @@ Use `list_boxes` to inspect available devboxes, their health, labels, and defaul
 Use `exec` to run JavaScript that uses global `fs`/`utils`, `figure(spec)`, and nested `tools` (`exec_command`, `wait_command`, `write_stdin`, `apply_patch`) in the target box's default working directory (check `list_boxes` for configured `workdir`, or pass `workdir` explicitly).
 Pass optional `box` to `exec` to target a specific machine (omitting `box` routes to the server's default box).
 Always pass values you want returned to `text(...)`. When `figure(spec)` prints `[Figure: <title>](mekugi:figure/<id>)`, include that link on its own line in your reply.
-If a script yields with a `cell_id`, poll or terminate it with `wait` (`cell_id` must be a string; namespaced `<box>:<cell_id>` IDs route automatically).
-Use `schedule_wakeup` to wake this thread once when idle (after a delay or at an RFC 3339 timestamp), and `switch_project` to move this thread to another absolute project directory."""
+For a running shell `session_id`, use `tools.wait_command` inside `exec` to wait for exit and `tools.write_stdin` only to send nonempty interactive input (or `terminate: true`).
+If a script yields with a `cell_id`, continue or terminate it with `wait` (`cell_id` must be a string; namespaced `<box>:<cell_id>` IDs route automatically).
+For a user-requested future check, use `schedule_wakeup` instead of sleeping or polling (after a delay or at an RFC 3339 timestamp), and `switch_project` to move this thread to another absolute project directory."""
 
 LIST_BOXES_DESCRIPTION = (
     "List all configured remote Linux/macOS devbox hosts and Docker sandboxes with their "
@@ -637,9 +638,10 @@ def create_mcp_server(
     @mcp.tool(
         name="schedule_wakeup",
         description=(
-            "Wake a connected Mekugi thread once when idle. Gemini requires the "
-            "current turn’s ticket; standalone Gemini Web cannot resume a thread. "
-            "Use after or at for a user-requested follow-up. No new user input."
+            "For a user-requested future check, schedule one wake-up instead of "
+            "sleeping or polling. Use after (e.g. \"5m\") or at (RFC 3339 with "
+            "offset). Resumes a connected Mekugi thread when idle; Gemini requires "
+            "this turn's ticket (standalone Gemini Web cannot resume). No new user input."
         ),
         annotations=tool_annotations,
         output_schema=None,

@@ -255,12 +255,10 @@ fn build_sandbox_tool_definitions() -> Vec<ToolDefinition> {
         "type": "object",
         "properties": {
             "session_id": {"type": "number"},
-            "chars": {"type": "string"},
-            "yield_time_ms": {"type": "number"},
-            "max_output_tokens": {"type": "number"},
-            "terminate": {"type": "boolean"}
+            "chars": {"type": "string", "description": "Nonempty input for the terminal."},
+            "max_output_tokens": {"type": "number"}
         },
-        "required": ["session_id"]
+        "required": ["session_id", "chars"]
     });
     let sbx_schema = json!({
         "type": "object",
@@ -274,21 +272,21 @@ fn build_sandbox_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         tool(
             "exec_command",
-            "Runs a command inside the Docker Cloud Sandbox.",
+            "Runs a command inside the Docker Cloud Sandbox to exit or hand off once. Use wait_command to synchronize.",
             Some(exec_schema),
             true,
         ),
         tool(
             "wait_command",
-            "Waits for one or more running sandbox process sessions to exit.",
+            "Wait for one or more running sandbox process sessions to exit (any or all) and return their output.",
             Some(wait_command_schema),
-            true,
+            false,
         ),
         tool(
             "write_stdin",
-            "Writes stdin to a running sandbox process session and polls output.",
+            "Writes nonempty characters to a running interactive sandbox process session and returns recent output. Use wait_command to wait for completion.",
             Some(write_stdin_schema),
-            true,
+            false,
         ),
         tool(
             "apply_patch",
@@ -588,22 +586,16 @@ async fn run_sandbox_write_stdin(
     let proc_id = tracked.process_id;
     let mut resume_from = tracked.resume_from;
     let chars = args.get("chars").and_then(Value::as_str).unwrap_or("");
-    let yield_ms = args
-        .get("yield_time_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(250)
-        .min(45_000);
+    if chars.is_empty() {
+        return Err("Send nonempty chars or use wait_command for completion.".into());
+    }
 
     let start = Instant::now();
-    if !chars.is_empty() {
-        client
-            .interact_process(rec, &proc_id, Some(chars.as_bytes()), false)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    if yield_ms > 0 {
-        tokio::time::sleep(Duration::from_millis(yield_ms.min(500))).await;
-    }
+    client
+        .interact_process(rec, &proc_id, Some(chars.as_bytes()), false)
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
     let page = client
         .read_process_output(rec, &proc_id, resume_from.as_deref())
         .await

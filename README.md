@@ -144,7 +144,8 @@ docker compose -f docker-compose.yml -f docker/devbox/compose.plane.yml \
 - **`exec(code, box?, yield_time_ms?, max_output_tokens?)`** runs JavaScript
   in Mekugi's V8 isolate on the selected box (default: `DEFAULT_BOX`).
   Use `tools.exec_command` with a shell `cmd` or shell-free `argv`, optional
-  `stdin` and `env`, plus `tools.write_stdin` and `tools.apply_patch`.
+  `stdin` and `env`, plus `tools.wait_command`, `tools.write_stdin` and
+  `tools.apply_patch`.
   Cells support `// @exec: {...}`, `text()`, `store()`, `load()`, `exit()`
   and `yield_control()`.
 - **`wait(cell_id, box?, yield_time_ms?, max_output_tokens?, terminate?)`**

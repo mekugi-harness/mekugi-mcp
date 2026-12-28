@@ -46,7 +46,7 @@ fn build_nested_tool_definitions() -> Vec<ToolDefinition> {
             "workdir": {"type": "string", "description": "Optional working directory (defaults to the devbox's configured working directory)."},
             "shell": {"type": "string", "description": "Optional shell executable for cmd mode (defaults to /bin/bash)."},
             "login": {"type": "boolean", "description": "Run shell with -l login semantics in cmd mode (default true)."},
-            "tty": {"type": "boolean", "description": "Allocate a PTY for interactive sessions (default false)."},
+            "tty": {"type": "boolean", "description": "True opens an interactive PTY. Send input with write_stdin (default false)."},
             "background": {"type": "boolean", "description": "Start the command and immediately return its session ID without waiting (default false)."},
             "timeout_ms": {"type": "number", "description": "Optional process timeout in ms; terminates the command if it has not exited."},
             "yield_time_ms": {"type": "number", "description": "How long to wait in ms before returning a running session ID (default 10000)."},
@@ -79,8 +79,7 @@ fn build_nested_tool_definitions() -> Vec<ToolDefinition> {
         "type": "object",
         "properties": {
             "session_id": {"type": "number", "description": "Identifier of the running shell session."},
-            "chars": {"type": "string", "description": "Bytes/characters to write to stdin (empty string polls output)."},
-            "yield_time_ms": {"type": "number", "description": "How long to wait in ms for output (default 250)."},
+            "chars": {"type": "string", "description": "Nonempty input for the terminal (omitted only when terminate is true)."},
             "max_output_tokens": {"type": "number", "description": "Maximum output tokens to return (default 10000)."},
             "terminate": {"type": "boolean", "description": "Terminate the running shell session and return any buffered output (default false)."}
         },
@@ -90,21 +89,21 @@ fn build_nested_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         tool(
             "exec_command",
-            "Runs a command in a shell (cmd) or directly without a shell (argv, with optional stdin and env) inside the devbox, returning output or a session ID.",
+            "Runs a command in a shell (cmd) or directly without a shell (argv, with optional stdin and env) to exit or hand off once. Use wait_command to synchronize.",
             Some(exec_schema),
             true,
         ),
         tool(
             "wait_command",
-            "Waits for one or more running exec_command shell sessions to exit and returns their output.",
+            "Wait for one or more running exec_command shell sessions to exit (any or all) and return their output.",
             Some(wait_command_schema),
-            true,
+            false,
         ),
         tool(
             "write_stdin",
-            "Writes characters to an existing exec_command session, polls output, or terminates it.",
+            "Writes nonempty characters to an existing interactive exec_command session and returns recent output, or terminates it when terminate is true. Use wait_command to wait for completion.",
             Some(write_stdin_schema),
-            true,
+            false,
         ),
         tool(
             "apply_patch",
@@ -403,7 +402,7 @@ impl BoxTools for DevboxTools {
                 pm.write_stdin(
                     sid,
                     args.get("chars").and_then(|v| v.as_str()).unwrap_or(""),
-                    args.get("yield_time_ms").and_then(|v| v.as_u64()),
+                    None,
                     args.get("max_output_tokens")
                         .and_then(|v| v.as_u64())
                         .map(|v| v as usize),
