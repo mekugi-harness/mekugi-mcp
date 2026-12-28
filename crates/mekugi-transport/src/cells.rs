@@ -76,7 +76,8 @@ impl Delegate {
         }
         let mut item = json!({"type":"agentMessage","id":Uuid::new_v4().simple().to_string(),"delivery":"async","text":""});
         let result = if name == ASK {
-            let questions = cm::async_questions(args)?;
+            let (body, questions) = cm::async_questions(args)?;
+            item["text"] = Value::String(body);
             let ids = json!({"ids":questions.iter().map(|q|&q.id).collect::<Vec<_>>()});
             item["questions"] = json!(questions);
             ids

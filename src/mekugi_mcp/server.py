@@ -90,7 +90,7 @@ _SWITCH_PARAMS: dict[str, str] = _DEFAULT_CANONICAL_SPECS["switch_project_params
 SERVER_INSTRUCTIONS = """Remote devbox and Docker sandbox bridge for Mekugi's V8 code-mode runtime.
 Use `list_boxes` to inspect configured machines, health, labels, and default selection.
 Pass optional `box` to `exec`, `wait`, or `switch_project` to target a specific machine (omitting `box` routes to the default box; namespaced `<box>:<cell_id>` IDs route automatically).
-When `figure(spec)` prints `[Figure: <title>](mekugi:figure/<id>)`, include that link on its own line in your reply."""
+Use `mekugi-ui` fences for interactive replies; when `ui` prints `[Figure: <title>](mekugi:figure/<id>)`, include that link on its own line in your reply."""
 
 LIST_BOXES_DESCRIPTION = (
     "List all configured remote Linux/macOS devbox hosts and Docker sandboxes with their "

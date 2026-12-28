@@ -197,9 +197,13 @@ async fn test_rust_devbox_multi_box_cluster_e2e() {
     assert!(saved["startedMs"].as_i64().unwrap() > 0);
 
     let interaction = cluster.exec(Some("beta"), r#"
-        text(await tools.request_user_input_async({questions:[{question:"Target?",options:[{label:"A",recommended:true,preview_figure:{type:"bar",title:"Latency",unit:"ms",items:[{label:"Now",value:12}]}}]}]}));
+        ui`<Text>Deployment</Text>`;
+        text(await tools.request_user_input_async({questions:[{
+            question:"Target?", body_ui:"<Heading>Targets</Heading>",
+            options:[{label:"A",recommended:true,preview_ui:'<Metric label="Latency" value={12} unit="ms"/>'}]
+        }]}));
         try { await tools.send_message_to_user_async({message:" "}); } catch { text("blank rejected"); }
-        text(await tools.send_message_to_user_async({message:"Working"}));
+        text(await tools.send_message_to_user_async({message:"Working\n```mekugi-ui\n<Badge>Started</Badge>\n```"}));
     "#.into(),5000,10000,None).await.unwrap();
     assert_eq!(interaction.messages.len(), 2, "{}", interaction.text);
     let first: serde_json::Value = serde_json::from_str(&interaction.messages[0]).unwrap();
@@ -207,6 +211,22 @@ async fn test_rust_devbox_multi_box_cluster_e2e() {
     assert!(interaction.text.contains(q["id"].as_str().unwrap()));
     assert_eq!(q["options"][0]["preview"]["kind"], "figure");
     assert!(interaction.text.contains("blank rejected"));
+    assert_eq!(interaction.figures.len(), 1);
+    assert!(interaction.figures[0].contains("Deployment"));
+    let body = first["item"]["text"].as_str().unwrap();
+    assert!(body.starts_with("```mekugi-view\n") && body.contains("Targets"));
+    assert!(
+        q["options"][0]["preview"]["figure"]
+            .as_str()
+            .unwrap()
+            .contains("Latency")
+    );
+    let second: serde_json::Value = serde_json::from_str(&interaction.messages[1]).unwrap();
+    let message = second["item"]["text"].as_str().unwrap();
+    assert!(message.starts_with("Working\n```mekugi-view\n") && message.contains("Started"));
+    for private in ["Targets", "Latency", "Started", "mekugi-view"] {
+        assert!(!interaction.text.contains(private), "{}", interaction.text);
+    }
     let messages = mekugi_transport::pb::UserMessages {
         ticket: receipt.ticket.clone(),
         items: vec![first["item"].to_string()],
