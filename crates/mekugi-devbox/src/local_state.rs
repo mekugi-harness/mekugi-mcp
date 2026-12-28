@@ -271,6 +271,8 @@ pub fn record_exec_history(
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let code = mekugi_transport::sbx::preamble::strip_sbx_preamble(code);
+    let code = code.as_ref();
     if let Ok(meta) = std::fs::metadata(&path)
         && meta.len() > 1_048_576
         && let Ok(existing) = std::fs::read_to_string(&path)
