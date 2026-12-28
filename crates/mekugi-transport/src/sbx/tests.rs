@@ -284,6 +284,7 @@ impl DevboxBackend for FakeStreamDevbox {
             more_output: false,
             error_text: None,
             figures: vec![],
+            messages: vec![],
         })
     }
 
@@ -338,6 +339,7 @@ impl DevboxBackend for FakeStreamDevbox {
                         more_output: false,
                         error_text: None,
                         figures: vec![],
+                        messages: vec![],
                     },
                 )),
             }))
@@ -354,6 +356,7 @@ impl DevboxBackend for FakeStreamDevbox {
             more_output: false,
             error_text: None,
             figures: vec![],
+            messages: vec![],
         })
     }
 
@@ -491,6 +494,37 @@ async fn test_sbx_lifecycle_monitor_and_exec_stream_delegation() {
 
     let after_start = cluster.list_boxes(2000).await;
     assert_eq!(after_start[1].status, "ok");
+
+    // Exercise a real V8 session against the fake sandbox API when a host is provisioned.
+    if std::env::var_os("CODE_MODE_HOST_BIN").is_some() {
+        let cell = cluster
+            .exec(
+                Some("dev-sbx"),
+                r#"await yield_control(); text(await sbx.list()); await tools.send_message_to_user_async({message:"Sandbox ready"});"#.into(),
+                5000,
+                2000,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cell.status, "yielded");
+        let result = cluster.wait(&cell.cell_id, None, 5000, 2000, false).await.unwrap();
+        assert!(result.text.contains("dev-sbx"), "{}", result.text);
+        assert_eq!(result.messages.len(), 1);
+        assert!(result.messages[0].contains("Sandbox ready"));
+
+        let failure = cluster
+            .exec(
+                Some("dev-sbx"),
+                r#"throw new Error("sandbox failure")"#.into(),
+                5000,
+                2000,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(failure.text.contains("sandbox failure"), "{}", failure.text);
+    }
 
     // Expose port -> returns preview URL.
     let port_bytes = sbx

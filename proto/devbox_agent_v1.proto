@@ -9,6 +9,7 @@ service DevboxAgent {
   rpc Exec(ExecRequest) returns (ExecResponse);
   rpc ExecStream(stream ExecStreamClientMsg) returns (stream ExecStreamServerMsg);
   rpc Wait(WaitRequest) returns (WaitResponse);
+  rpc RecordMessages(UserMessages) returns (RecordMessagesResponse);
   rpc RecordWakeup(WakeupReceipt) returns (RecordWakeupResponse);
   rpc GetInfo(GetInfoRequest) returns (GetInfoResponse);
   rpc GetCodeModeDocs(GetCodeModeDocsRequest) returns (GetCodeModeDocsResponse);
@@ -25,6 +26,13 @@ message WakeupReceipt {
 
 message RecordWakeupResponse {}
 
+message UserMessages {
+  string ticket = 1;
+  repeated string items = 2;
+}
+
+message RecordMessagesResponse {}
+
 message ExecRequest {
   string code = 1;
   uint32 yield_time_ms = 2;
@@ -39,6 +47,7 @@ message ExecResponse {
   bool more_output = 4;
   optional string error_text = 5;
   repeated string figures = 6;
+  repeated string messages = 7;
 }
 
 message ExecStreamStart {
@@ -89,6 +98,7 @@ message WaitResponse {
   bool more_output = 4;
   optional string error_text = 5;
   repeated string figures = 6;
+  repeated string messages = 7;
 }
 
 message GetInfoRequest {}

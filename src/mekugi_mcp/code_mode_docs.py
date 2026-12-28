@@ -19,7 +19,9 @@ NESTED_TOOL_BULLETS = """- `await tools.exec_command({ cmd: string, workdir?: st
   (`cmd` and `argv` are mutually exclusive; `argv` spawns directly without a shell, `stdin` writes raw UTF-8 bytes and closes EOF immediately)
 - `await tools.wait_command({ session_ids: number[], wait_mode?: "any" | "all", max_output_tokens?: number }): Promise<string>`
 - `await tools.write_stdin({ session_id: number, chars?: string, yield_time_ms?: number, max_output_tokens?: number, terminate?: boolean }): Promise<string>`
-- `await tools.apply_patch(patch: string): Promise<string>` (Codex `*** Begin Patch` ... `*** End Patch` format)"""
+- `await tools.apply_patch(patch: string): Promise<string>` (Codex `*** Begin Patch` ... `*** End Patch` format)
+- `await tools.request_user_input_async({ questions: [{ question, header?, options?: [{ label, description?, recommended?, preview?, preview_figure? }] }], ticket? })`: ask without waiting. Returns `{ids}`. Replies arrive in `<question_answers>`.
+- `await tools.send_message_to_user_async({ message, ticket? })`: message the user mid-turn."""
 
 NESTED_TOOLS_SECTION = f"Nested tools available on `tools`:\n{NESTED_TOOL_BULLETS}"
 
@@ -65,12 +67,6 @@ SHELL_HELPERS_SECTION = """Session shell helpers on `PATH` (ordinary pipes work;
 - `msymbol [--workspace ROOT] (def|refs) PATH [LINE] SYMBOL [N] ...`: resolve defs/refs (`LINE` for locals/ambiguous, `N` for occurrence; batchable; Rust analysis is offline and may be incomplete).
 - `mrun (-n N|--max-tokens N) [--head|--tail] [--] CMD [ARG...]`: keep a bounded foreground window (default tail; discarded output is unrecoverable; use native waits for background/interactive)."""
 
-ASYNC_USER_SECTION = """Async user communication:
-- `request_user_input_async({ questions: [{ question, header?, options?: [{ label, description?, preview?, preview_figure?, recommended? }] }] })`: ask structured questions without blocking the turn (returns `{"ids":[...]}`; replies arrive in `<question_answers>[...]</question_answers>`).
-- `send_message_to_user_async({ message })`: send a concise non-blocking update, blocker, or mid-turn answer (never questions or final answers).
-- `schedule_wakeup({ after?, at?, reason?, ticket? })`: wake a connected Mekugi thread once when idle. Gemini requires the current turn’s ticket (pass exactly one of `after` like `30s`/`5m`/`24h`/`2d` or RFC 3339 `at`; optional `reason` label).
-- `switch_project({ cwd })`: move this thread to another absolute project directory from the next step, including resume."""
-
 FS_HELPER_SECTION = """Global `fs` and `utils` helpers (Node.js `fs/promises` semantics, relative to devbox workdir):
 - `await fs.readFile(path, "utf8" | "base64" | { encoding: "utf8" | "base64" })`
 - `await fs.writeFile(path, data, "utf8" | "base64" | { encoding?, flag?: "w" | "wx", mode? }?)`
@@ -97,8 +93,6 @@ EXEC_TOOL_DESCRIPTION = (
     + FS_HELPER_SECTION
     + "\n\n"
     + SHELL_HELPERS_SECTION
-    + "\n\n"
-    + ASYNC_USER_SECTION
     + """
 - Optional first-line pragma: `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 10000}`.
 - Global helpers: `text(value)`, `image(dataUrlOrItem)`, `exit()`, `figure(spec)`, `store(key, value)`, `load(key)`, `notify(value)`, `yield_control()`, `setTimeout`, `clearTimeout`, `ALL_TOOLS`.
@@ -163,7 +157,6 @@ def render_tool_descriptions(
         sections.append(FS_HELPER_SECTION)
     sections.append(NESTED_TOOLS_SECTION)
     sections.append(SHELL_HELPERS_SECTION)
-    sections.append(ASYNC_USER_SECTION)
     if sbx_enabled:
         sections.append(SBX_HELPER_SECTION)
     sections.extend((MCP_BRIDGE_NOTES, CODE_MODE_CLIENT_EXAMPLE))

@@ -180,23 +180,59 @@ pub async fn record_wakeup(
     receipt: mekugi_transport::pb::WakeupReceipt,
 ) -> Result<(), tonic::Status> {
     use tonic::Status;
-    let (chat, turn) = receipt.ticket.split_once(':').unwrap_or_default();
+    if receipt.reason.len() > 512 || receipt.id.len() > 64 || receipt.at.len() > 64 {
+        return Err(Status::invalid_argument("Invalid wake-up receipt"));
+    }
+    record_turn(
+        &receipt.ticket,
+        "devbox-wakeups",
+        json!({
+            "id": receipt.id, "at": receipt.at, "reason": receipt.reason,
+        }),
+    )
+    .await
+}
+
+pub async fn record_messages(
+    receipt: mekugi_transport::pb::UserMessages,
+) -> Result<(), tonic::Status> {
+    let items = receipt
+        .items
+        .iter()
+        .map(|item| {
+            let item: serde_json::Value = serde_json::from_str(item)
+                .map_err(|_| tonic::Status::invalid_argument("Invalid message"))?;
+            if item["type"] != "agentMessage" || item["delivery"] != "async" {
+                return Err(tonic::Status::invalid_argument("Expected an async message"));
+            }
+            Ok(item)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    record_turn(&receipt.ticket, "devbox-messages", json!({"items":items})).await
+}
+
+async fn record_turn(
+    ticket: &str,
+    directory: &str,
+    mut line: serde_json::Value,
+) -> Result<(), tonic::Status> {
+    use tonic::Status;
+    let (chat, turn) = ticket.split_once(':').unwrap_or_default();
     if chat.len() != 24
         || turn.len() != 32
         || !chat
             .bytes()
             .chain(turn.bytes())
             .all(|c| c.is_ascii_hexdigit())
-        || receipt.reason.len() > 512
-        || receipt.id.len() > 64
-        || receipt.at.len() > 64
     {
-        return Err(Status::invalid_argument("Invalid wake-up receipt"));
+        return Err(Status::invalid_argument("Invalid turn ticket"));
     }
+    line["turn"] = json!(turn);
+    line["startedMs"] = json!(now_unix_ms());
     let dir = mekugi_state_dir()
         .ok_or_else(|| Status::failed_precondition("No state directory"))?
-        .join("devbox-wakeups");
-    let failure = |_: std::io::Error| Status::internal("Could not persist wake-up receipt");
+        .join(directory);
+    let failure = |_: std::io::Error| Status::internal("Could not persist turn receipt");
     tokio::fs::create_dir_all(&dir).await.map_err(failure)?;
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)
@@ -205,13 +241,6 @@ pub async fn record_wakeup(
         .open(dir.join(format!("{chat}.jsonl")))
         .await
         .map_err(failure)?;
-    let line = json!({
-        "startedMs": now_unix_ms(),
-        "turn": turn,
-        "id": receipt.id,
-        "at": receipt.at,
-        "reason": receipt.reason,
-    });
     file.write_all(format!("\n{line}\n").as_bytes())
         .await
         .map_err(failure)?;

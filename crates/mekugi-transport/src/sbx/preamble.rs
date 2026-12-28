@@ -1,6 +1,6 @@
 pub const SBX_TOOL_NAME: &str = "sbx_call";
 
-const CODE_MODE_PRAGMA_PREFIX: &str = "// @exec:";
+use codex_code_mode::CODE_MODE_PRAGMA_PREFIX;
 
 /// Compact V8 preamble exposing the minimal `sbx.*` lifecycle API on `globalThis`.
 pub const SBX_PREAMBLE: &str = r#"const sbx = Object.freeze({

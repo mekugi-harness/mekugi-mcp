@@ -110,7 +110,7 @@ async fn test_rust_devbox_multi_box_cluster_e2e() {
 
     let (mut child_a, grpc_a, _http_a) =
         start_devbox(&host_bin, &dir_a, "tok-a", docs_file.to_str().unwrap()).await;
-    let (mut child_b, grpc_b, _http_b) = start_devbox(&host_bin, &dir_b, "tok-b", "").await;
+    let (mut child_b, grpc_b, http_b) = start_devbox(&host_bin, &dir_b, "tok-b", "").await;
 
     // 1. Auth rejection on wrong token
     let bad_cfg = ClusterConfig::single_box(
@@ -196,6 +196,61 @@ async fn test_rust_devbox_multi_box_cluster_e2e() {
     assert_eq!(saved["reason"], receipt.reason);
     assert!(saved["startedMs"].as_i64().unwrap() > 0);
 
+    let interaction = cluster.exec(Some("beta"), r#"
+        text(await tools.request_user_input_async({questions:[{question:"Target?",options:[{label:"A",recommended:true,preview_figure:{type:"bar",title:"Latency",unit:"ms",items:[{label:"Now",value:12}]}}]}]}));
+        try { await tools.send_message_to_user_async({message:" "}); } catch { text("blank rejected"); }
+        text(await tools.send_message_to_user_async({message:"Working"}));
+    "#.into(),5000,10000,None).await.unwrap();
+    assert_eq!(interaction.messages.len(), 2, "{}", interaction.text);
+    let first: serde_json::Value = serde_json::from_str(&interaction.messages[0]).unwrap();
+    let q = &first["item"]["questions"][0];
+    assert!(interaction.text.contains(q["id"].as_str().unwrap()));
+    assert_eq!(q["options"][0]["preview"]["kind"], "figure");
+    assert!(interaction.text.contains("blank rejected"));
+    let messages = mekugi_transport::pb::UserMessages {
+        ticket: receipt.ticket.clone(),
+        items: vec![first["item"].to_string()],
+    };
+    assert!(
+        unauthorized
+            .record_messages(messages.clone())
+            .await
+            .is_err()
+    );
+    for token in ["wrong-tok", "tok-b"] {
+        let config = ClusterConfig::single_box(
+            Some("beta"),
+            format!("http://127.0.0.1:{http_b}"),
+            Some(token.into()),
+        )
+        .validate(None)
+        .unwrap();
+        let http = ClusterManager::new(config, None).unwrap();
+        let result = http
+            .resolve_box(None)
+            .unwrap()
+            .record_messages(messages.clone())
+            .await;
+        if token == "wrong-tok" {
+            assert!(result.is_err());
+        } else {
+            result.unwrap();
+        }
+    }
+    let http_saved: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir_b.join(format!("mekugi/devbox-messages/{chat}.jsonl"))).unwrap(),
+    )
+    .unwrap();
+    default.record_messages(messages).await.unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir_a.join(format!("mekugi/devbox-messages/{chat}.jsonl"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(http_saved["items"], saved["items"]);
+    assert_eq!(http_saved["turn"], turn);
+    assert_eq!(saved["items"][0], first["item"]);
+    assert_eq!(saved["turn"], turn);
+
     // 3. list_boxes + GetCodeModeDocs over gRPC
     let boxes = cluster.list_boxes(1500).await;
     assert_eq!(boxes.len(), 3);
@@ -275,7 +330,7 @@ text([raw, piped, envOut, "ERR:" + bothErr].join("\n---\n"));
     let yielded = cluster
         .exec(
             Some("beta"),
-            r#"await new Promise(r => setTimeout(r, 350)); text("beta-ok:" + await tools.exec_command({ cmd: "pwd" }));"#
+            r#"await new Promise(r => setTimeout(r, 350)); await tools.send_message_to_user_async({message:"After yield"}); text("beta-ok:" + await tools.exec_command({ cmd: "pwd" }));"#
                 .into(),
             50,
             10_000,
@@ -291,8 +346,30 @@ text([raw, piped, envOut, "ERR:" + bothErr].join("\n---\n"));
         .wait(&yielded.cell_id, None, 5000, 10_000, false)
         .await
         .unwrap();
+    assert_eq!(waited.messages.len(), 1);
+    assert!(waited.messages[0].contains("After yield"));
     assert!(waited.text.contains("beta-ok:"));
     assert!(waited.text.contains(dir_b.to_str().unwrap()));
+
+    // Delegated calls can arrive after the initial response on ExecStream.
+    let streamed = default
+        .exec_with_tool_callback(
+            r#"await yield_control(); text(await tools.sbx_call({op:"list"}));"#.into(),
+            5000,
+            1000,
+            None,
+            vec!["sbx_call".into()],
+            |name, input| async move {
+                assert_eq!(name, "sbx_call");
+                assert_eq!(serde_json::from_slice::<serde_json::Value>(&input).unwrap()["op"], "list");
+                Ok(br#"["delegated"]"#.to_vec())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(streamed.status, "yielded");
+    let done = default.wait(streamed.cell_id, 5000, 1000, false).await.unwrap();
+    assert!(done.text.contains("delegated"), "{}", done.text);
 
     // 6. Concurrent slow + fast command on SAME single HTTP/2 channel (alpha) do not block
     let c1 = cluster.clone();

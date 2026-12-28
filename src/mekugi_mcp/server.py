@@ -7,6 +7,7 @@ Python stays focused on FastMCP tool registration, Google OAuth, and schema sani
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import itertools
 import json
@@ -22,6 +23,7 @@ from typing import Annotated, Any
 
 import uvicorn
 from fastmcp import Context, FastMCP
+from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool
 from pydantic import Field
@@ -45,6 +47,8 @@ from mekugi_mcp.schema_sanitizer import GeminiSchemaSanitizerMiddleware
 logger = logging.getLogger(__name__)
 
 _FIGURE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+_TURN_TICKET = re.compile(r"[a-f0-9]{24}:[a-f0-9]{32}")
+_MAX_RECEIPT_LOOKUP_BYTES = 2 << 20
 _YIELDED_CELL_RE = re.compile(r"Script running with cell ID\s+([^\s.,;]+)")
 
 
@@ -94,7 +98,6 @@ Use `exec` to run JavaScript that uses global `fs`/`utils`, `figure(spec)`, and 
 Pass optional `box` to `exec` to target a specific machine (omitting `box` routes to the server's default box).
 Always pass values you want returned to `text(...)`. When `figure(spec)` prints `[Figure: <title>](mekugi:figure/<id>)`, include that link on its own line in your reply.
 If a script yields with a `cell_id`, poll or terminate it with `wait` (`cell_id` must be a string; namespaced `<box>:<cell_id>` IDs route automatically).
-Use `request_user_input_async` for non-blocking structured questions and `send_message_to_user_async` for concise mid-turn updates or blockers (never questions or final answers).
 Use `schedule_wakeup` to wake this thread once when idle (after a delay or at an RFC 3339 timestamp), and `switch_project` to move this thread to another absolute project directory."""
 
 LIST_BOXES_DESCRIPTION = (
@@ -316,6 +319,8 @@ def create_mcp_server(
         for line in code.splitlines():
             stripped = line.strip()
             if stripped and not stripped.startswith("//"):
+                if _TURN_TICKET.search(stripped):
+                    return "code_mode.exec"
                 return stripped[:120]
         return "code_mode.exec"
 
@@ -381,6 +386,61 @@ def create_mcp_server(
             media_type="application/json",
             headers={"Cache-Control": "private, max-age=60"},
         )
+
+    def receipt_path(code: str, output: str) -> Path:
+        digest = hashlib.sha256(f"{code}\0{output}".encode()).hexdigest()
+        return figure_dir / "receipts" / f"{digest}.json"
+
+    @mcp.custom_route("/receipts/lookup", methods=["POST"])
+    async def lookup_receipt(request: Request) -> Response:
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > _MAX_RECEIPT_LOOKUP_BYTES:
+                return Response(status_code=413)
+            raw.extend(chunk)
+        try:
+            body = json.loads(raw)
+            if not isinstance(body, dict) or not all(isinstance(body.get(k), str) for k in ("code", "output")):
+                return Response(status_code=400)
+            path = receipt_path(body["code"], body["output"])
+            data = await asyncio.to_thread(path.read_bytes)
+            return Response(data, media_type="application/json", headers={"Cache-Control": "no-store"})
+        except (ValueError, RecursionError):
+            return Response(status_code=400)
+        except FileNotFoundError:
+            return Response(status_code=404)
+
+    def save_receipt(path: Path, items: list[dict[str, Any]]) -> None:
+        path.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
+        path.write_text(json.dumps({"version": 2, "items": items}, ensure_ascii=False), encoding="utf-8")
+
+    async def finish(source: str, data: dict[str, Any]) -> str:
+        text = str(data["text"])
+        try:
+            note = _store_figures(data.get("figures") or (), figure_dir)
+            if note:
+                text += f"\n{note}"
+            batches: dict[str, list[str]] = {}
+            local = []
+            for raw in data.get("messages") or ():
+                event = json.loads(raw)
+                ticket = event.get("ticket")
+                if ticket is None:
+                    local.append(event["item"])
+                else:
+                    if not _TURN_TICKET.fullmatch(ticket):
+                        raise ValueError("invalid Mekugi turn ticket")
+                    batches.setdefault(ticket, []).append(json.dumps(event["item"], ensure_ascii=False))
+            for ticket, items in batches.items():
+                await transport.record_messages(ticket, items)
+            if local:
+                # Only a client with the exact call and its unique result can look it up.
+                text += f"\nReceipt: {uuid.uuid4().hex}"
+                path = receipt_path(source, text)
+                await asyncio.to_thread(save_receipt, path, local)
+            return text
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ToolError(f"{data['text']}\nReceipt delivery failed: {exc}") from exc
 
     def _resolve_session_key(ctx: Context | None) -> str:
         if ctx is None:
@@ -485,8 +545,7 @@ def create_mcp_server(
                 "box": box or "",
                 "cellId": yielded_id,
             }
-        fig_note = _store_figures(data.get("figures") or (), figure_dir)
-        return f"{out_text}\n{fig_note}" if fig_note else out_text
+        return await finish(code, data)
 
     @mcp.tool(
         name="wait",
@@ -547,8 +606,7 @@ def create_mcp_server(
         out_text = str(data["text"])
         if terminate or not _extract_yielded_cell_id(out_text):
             active_processes.pop(cell_id, None)
-        fig_note = _store_figures(data.get("figures") or (), figure_dir)
-        return f"{out_text}\n{fig_note}" if fig_note else out_text
+        return await finish(f"wait:{cell_id}", data)
 
     @mcp.tool(
         name="list_boxes",
@@ -573,113 +631,8 @@ def create_mcp_server(
         }
         return json.dumps(payload, indent=2)
 
-    question_counter = itertools.count(1)
     wakeup_counter = itertools.count(1)
     switched_workdirs: dict[tuple[str, str], str] = {}
-
-    @mcp.tool(
-        name="request_user_input_async",
-        description=(
-            "Ask the user one or more structured questions without blocking the turn. "
-            "Returns session-unique question IDs; replies arrive in <question_answers>[...]</question_answers>."
-        ),
-        annotations=tool_annotations,
-        output_schema=None,
-    )
-    async def request_user_input_async_tool(
-        questions: Annotated[
-            list[dict[str, Any]],
-            Field(
-                description="One or more questions: { question, header?, options?: [{ label, description?, preview?, preview_figure?, recommended? }] }.",
-                min_length=1,
-            ),
-        ],
-    ) -> str:
-        enforce_allowed_email(
-            resolved_emails,
-            auth_enabled=auth_enabled,
-            allow_all_users=allow_all_users,
-        )
-        if not isinstance(questions, list) or not questions:
-            raise ValueError("request_user_input_async requires a non-empty questions list")
-        ids: list[str] = []
-        preview_figures: dict[str, str] = {}
-        for idx, q in enumerate(questions):
-            if not isinstance(q, dict):
-                raise ValueError(f"questions[{idx}] must be an object")
-            q_text = q.get("question")
-            if not isinstance(q_text, str) or not q_text.strip():
-                raise ValueError(f"questions[{idx}].question must be a non-empty string")
-            header = q.get("header")
-            if header is not None and not isinstance(header, str):
-                raise ValueError(f"questions[{idx}].header must be a string")
-            options = q.get("options")
-            qid = f"q{next(question_counter)}"
-            if options is not None:
-                if not isinstance(options, list) or not options:
-                    raise ValueError(f"questions[{idx}].options must be a non-empty list")
-                recommended_count = 0
-                for opt_idx, opt in enumerate(options):
-                    if not isinstance(opt, dict):
-                        raise ValueError(f"questions[{idx}].options[{opt_idx}] must be an object")
-                    label = opt.get("label")
-                    if not isinstance(label, str) or not label.strip():
-                        raise ValueError(
-                            f"questions[{idx}].options[{opt_idx}].label must be a non-empty string"
-                        )
-                    has_preview = opt.get("preview") is not None
-                    has_preview_fig = opt.get("preview_figure") is not None
-                    if has_preview and has_preview_fig:
-                        raise ValueError(
-                            f"questions[{idx}].options[{opt_idx}] cannot set both preview and preview_figure"
-                        )
-                    if has_preview_fig:
-                        fig_val = opt["preview_figure"]
-                        if not isinstance(fig_val, dict):
-                            raise ValueError(
-                                f"questions[{idx}].options[{opt_idx}].preview_figure must be an object"
-                            )
-                        if fig_val.get("type") == "report":
-                            raise ValueError(
-                                f"questions[{idx}].options[{opt_idx}].preview_figure must be a leaf figure (no report)"
-                            )
-                        preview_figures[f"{qid}:{opt_idx}"] = json.dumps(fig_val)
-                    if opt.get("recommended") is True:
-                        recommended_count += 1
-                if recommended_count > 1:
-                    raise ValueError(
-                        f"questions[{idx}] may mark at most one option as recommended"
-                    )
-            ids.append(qid)
-        payload: dict[str, Any] = {"ids": ids}
-        if preview_figures:
-            payload["preview_figures"] = preview_figures
-        return json.dumps(payload)
-
-    @mcp.tool(
-        name="send_message_to_user_async",
-        description=(
-            "Send a concise update, critical blocker, direction-changing finding, or brief answer "
-            "to a mid-turn user question or status request without ending the turn. "
-            "Do not send questions (use request_user_input_async) or final answers here."
-        ),
-        annotations=tool_annotations,
-        output_schema=None,
-    )
-    async def send_message_to_user_async_tool(
-        message: Annotated[
-            str,
-            Field(description="The concise update, blocker, or answer to send to the user."),
-        ],
-    ) -> str:
-        enforce_allowed_email(
-            resolved_emails,
-            auth_enabled=auth_enabled,
-            allow_all_users=allow_all_users,
-        )
-        if not isinstance(message, str) or not message.strip():
-            raise ValueError("send_message_to_user_async requires a non-empty message")
-        return json.dumps({"accepted": True})
 
     @mcp.tool(
         name="schedule_wakeup",
@@ -756,7 +709,7 @@ def create_mcp_server(
             raise ValueError("wake-up must be in the future")
         iso = due.isoformat(timespec="milliseconds").replace("+00:00", "Z")
         if ticket is not None:
-            if not re.fullmatch(r"[a-f0-9]{24}:[a-f0-9]{32}", ticket):
+            if not _TURN_TICKET.fullmatch(ticket):
                 raise ValueError("invalid Mekugi wake-up ticket")
             wid = f"w{uuid.uuid4().hex}"
             await transport.record_wakeup(ticket, wid, iso, reason or "")

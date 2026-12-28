@@ -133,8 +133,6 @@ async def test_mcp_list_tools_gemini_safe_and_no_gate() -> None:
         "exec",
         "wait",
         "list_boxes",
-        "request_user_input_async",
-        "send_message_to_user_async",
         "schedule_wakeup",
         "switch_project",
     }
@@ -402,68 +400,64 @@ def test_exec_tool_docs_match_mekugi_code_mode_contract() -> None:
             "mcat",
             "msymbol",
             "mrun",
-            "request_user_input_async",
-            "send_message_to_user_async",
-            "schedule_wakeup",
-            "switch_project",
+            "await tools.request_user_input_async(",
+            "await tools.send_message_to_user_async(",
             "mekugi:figure/",
         ):
             assert token in desc
 
 
 @pytest.mark.asyncio
-async def test_async_user_tools_validate_and_return_ids() -> None:
-    mcp = create_mcp_server(devbox_url="grpc://127.0.0.1:50052", use_env_auth=False)
+async def test_nested_messages_route_through_exec_and_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("MEKUGI_FIGURE_DIR", str(tmp_path))
+    transport = AsyncMock()
+    transport.default_box = "dev"
+    transport.sbx_enabled = False
+    ticket = "a" * 24 + ":" + "b" * 32
+    item = {"type": "agentMessage", "delivery": "async", "text": "Working"}
+    transport.exec.return_value = {
+        "text": "Script running with cell ID dev:1",
+        "messages": [json.dumps({"ticket": ticket, "item": item})],
+    }
+    transport.wait.return_value = {
+        "text": "Script completed",
+        "messages": [json.dumps({"item": item})],
+    }
+    mcp = create_mcp_server(cluster_transport=transport, use_env_auth=False)
     async with Client(mcp) as client:
-        tools = {t.name for t in await client.list_tools()}
-        assert "request_user_input_async" in tools
-        assert "send_message_to_user_async" in tools
+        code = f'await tools.send_message_to_user_async({{ticket:"{ticket}",message:"Working"}});'
+        await client.call_tool("exec", {"code": code})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=mcp.http_app()), base_url="http://test") as web:
+            listed = await web.get("/processes")
+            assert listed.json()["processes"][0]["processId"] == "dev:1"
+            assert ticket not in listed.text
+        transport.record_messages.assert_awaited_once()
+        saved_ticket, saved_items = transport.record_messages.await_args.args
+        assert saved_ticket == ticket
+        assert [json.loads(raw) for raw in saved_items] == [item]
+        result = await client.call_tool("wait", {"cell_id": "dev:1"})
+        transport.record_messages.side_effect = RuntimeError("offline")
+        failed = await client.call_tool("exec", {"code": "yield_control()"}, raise_on_error=False)
+        assert failed.is_error
+        assert "Script running with cell ID dev:1" in failed.content[0].text
+        assert "Receipt delivery failed: offline" in failed.content[0].text
+    output = result.content[0].text
+    assert "Working" not in output
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=mcp.http_app()), base_url="http://test") as web:
+        receipt = await web.post("/receipts/lookup", json={"code": "wait:dev:1", "output": output})
+        assert receipt.json() == {"version": 2, "items": [item]}
+        stale = await web.post("/receipts/lookup", json={"code": "wait:dev:2", "output": output})
+        assert stale.status_code == 404
+        assert (await web.post("/receipts/lookup", content=b"{")).status_code == 400
 
-        res1 = await client.call_tool(
-            "request_user_input_async",
-            {
-                "questions": [
-                    {
-                        "question": "Which option?",
-                        "header": "Choice",
-                        "options": [
-                            {"label": "A", "recommended": True, "preview_figure": {"type": "table", "title": "A", "columns": ["k"], "rows": [["1"]]}},
-                            {"label": "B", "preview": "Plain preview"},
-                        ],
-                    }
-                ]
-            },
-        )
-        payload1 = json.loads(res1.content[0].text)
-        assert payload1["ids"] == ["q1"]
-        assert "q1:0" in payload1["preview_figures"]
+        async def chunks():
+            for _ in range(3):
+                yield b"x" * (1 << 20)
 
-        res2 = await client.call_tool(
-            "request_user_input_async",
-            {"questions": [{"question": "Anything else?"}]},
-        )
-        assert json.loads(res2.content[0].text) == {"ids": ["q2"]}
-
-        with pytest.raises(Exception):
-            await client.call_tool(
-                "request_user_input_async",
-                {
-                    "questions": [
-                        {
-                            "question": "Bad?",
-                            "options": [
-                                {"label": "A", "preview": "x", "preview_figure": {"type": "table"}},
-                            ],
-                        }
-                    ]
-                },
-            )
-
-        msg_res = await client.call_tool("send_message_to_user_async", {"message": "Working on it."})
-        assert json.loads(msg_res.content[0].text) == {"accepted": True}
-
-        with pytest.raises(Exception):
-            await client.call_tool("send_message_to_user_async", {"message": "   "})
+        oversized = await web.post("/receipts/lookup", content=chunks())
+        assert oversized.status_code == 413
 
 
 @pytest.mark.asyncio

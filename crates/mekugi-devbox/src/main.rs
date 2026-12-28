@@ -1,9 +1,9 @@
 mod apply_patch;
 mod code_mode_client;
 mod docs;
+#[cfg(test)]
 mod fs_ops;
 mod local_state;
-mod pragma;
 mod pty_manager;
 mod systemd;
 
@@ -170,6 +170,7 @@ impl DevboxBackend for AppState {
             more_output: outcome.more_output,
             error_text: outcome.error_text,
             figures: outcome.figures,
+            messages: outcome.messages,
         })
     }
 
@@ -194,7 +195,7 @@ impl DevboxBackend for AppState {
         let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Vec<u8>, String>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let pending_reader = pending.clone();
-        let reader_task = tokio::spawn(async move {
+        let reader_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
             while let Ok(Some(msg)) = inbound.message().await {
                 if let Some(pb::exec_stream_client_msg::Msg::ToolReply(reply)) = msg.msg
                     && let Some(tx) = pending_reader.lock().await.remove(&reply.invocation_id)
@@ -209,13 +210,15 @@ impl DevboxBackend for AppState {
             for (_, tx) in pending_reader.lock().await.drain() {
                 let _ = tx.send(Err("ExecStream client disconnected".into()));
             }
-        });
+        }));
 
-        let out_for_cb = outbound.clone();
+        // Native delegates retain the reply reader across yields and drop it at cell close.
+        let replies = (outbound.clone(), reader_task);
         let pending_for_cb = pending.clone();
         let handler: code_mode_client::DelegatedToolHandler =
             Arc::new(move |invocation_id, tool_name, arguments_json| {
-                let out_c = out_for_cb.clone();
+                let (out, _) = &replies;
+                let out_c = out.clone();
                 let pend_c = pending_for_cb.clone();
                 Box::pin(async move {
                     let (tx, rx) = oneshot::channel();
@@ -263,15 +266,7 @@ impl DevboxBackend for AppState {
                 workdir_override,
             )
             .await
-            .map_err(Status::internal);
-
-        let outcome = match outcome {
-            Ok(o) => o,
-            Err(err) => {
-                reader_task.abort();
-                return Err(err);
-            }
-        };
+            .map_err(Status::internal)?;
         if matches!(outcome.status.as_str(), "running" | "yielded") && !outcome.cell_id.is_empty() {
             self.active_cells_meta.lock().await.insert(
                 outcome.cell_id.clone(),
@@ -293,9 +288,7 @@ impl DevboxBackend for AppState {
             outcome.error_text.as_deref().unwrap_or(""),
             &outcome.figures,
         );
-        let cell_id = outcome.cell_id.clone();
-        let is_running = matches!(outcome.status.as_str(), "running" | "yielded") && !cell_id.is_empty();
-        let send_res = outbound
+        let _ = outbound
             .send(Ok(pb::ExecStreamServerMsg {
                 msg: Some(pb::exec_stream_server_msg::Msg::FinalResponse(
                     pb::ExecResponse {
@@ -305,21 +298,11 @@ impl DevboxBackend for AppState {
                         more_output: outcome.more_output,
                         error_text: outcome.error_text,
                         figures: outcome.figures,
+                        messages: outcome.messages,
                     },
                 )),
             }))
             .await;
-        if is_running && send_res.is_ok() {
-            // Keep the bidirectional stream and reply reader alive while the yielded
-            // cell runs so in-flight and subsequent delegated tool calls succeed.
-            let keeper = tokio::spawn(async move {
-                let _outbound_hold = outbound;
-                let _ = reader_task.await;
-            });
-            self.client.attach_cell_stream_guard(&cell_id, keeper).await;
-        } else {
-            reader_task.abort();
-        }
         Ok(())
     }
 
@@ -351,6 +334,7 @@ impl DevboxBackend for AppState {
             more_output: outcome.more_output,
             error_text: outcome.error_text,
             figures: outcome.figures,
+            messages: outcome.messages,
         })
     }
 
@@ -367,6 +351,10 @@ impl DevboxBackend for AppState {
             active_shells: self.client.active_shell_count().await,
             error: (!running).then(|| "codex-code-mode-host is not running".into()),
         })
+    }
+
+    async fn record_messages(&self, receipt: pb::UserMessages) -> Result<(), Status> {
+        local_state::record_messages(receipt).await
     }
 
     async fn record_wakeup(&self, receipt: pb::WakeupReceipt) -> Result<(), Status> {
@@ -441,6 +429,23 @@ async fn http_exec(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))))?;
     Ok(Json(serde_json::to_value(outcome).unwrap_or_default()))
+}
+
+async fn http_messages(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(receipt): Json<pb::UserMessages>,
+) -> Result<StatusCode, (StatusCode, Json<Value>)> {
+    state.authorize_http(&headers)?;
+    state.record_messages(receipt).await.map_err(|err| {
+        let status = if err.code() == tonic::Code::InvalidArgument {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        (status, Json(json!({"error": err.message()})))
+    })?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn http_wait(
@@ -701,6 +706,7 @@ async fn main() {
             .route("/health", get(http_health))
             .route("/exec", post(http_exec))
             .route("/wait", post(http_wait))
+            .route("/messages", post(http_messages))
             .route("/code-mode-docs", get(http_docs))
             .with_state(state);
 

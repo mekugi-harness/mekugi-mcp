@@ -55,6 +55,8 @@ pub struct ExecOutcome {
     pub error_text: Option<String>,
     #[serde(default)]
     pub figures: Vec<String>,
+    #[serde(default)]
+    pub messages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,6 +279,8 @@ struct HttpExecResponse {
     #[serde(default)]
     figures: Vec<String>,
     #[serde(default)]
+    messages: Vec<String>,
+    #[serde(default)]
     error: Option<String>,
 }
 
@@ -333,6 +337,34 @@ impl BoxNode {
         }
     }
 
+    pub async fn record_messages(&self, receipt: pb::UserMessages) -> Result<(), TransportError> {
+        let timeout = Duration::from_secs(5);
+        match &self.transport {
+            BoxTransport::Grpc(pool) => pool
+                .next_client()
+                .record_messages(pool.build_request(receipt, timeout))
+                .await
+                .map(|_| ())
+                .map_err(|status| TransportError::Grpc {
+                    box_name: self.config.name.clone(),
+                    message: status.to_string(),
+                }),
+            BoxTransport::Http(http) => http
+                .client
+                .post(format!("{}/messages", http.base_url))
+                .timeout(timeout)
+                .json(&receipt)
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map(|_| ())
+                .map_err(|err| TransportError::Http {
+                    box_name: self.config.name.clone(),
+                    message: err.to_string(),
+                }),
+        }
+    }
+
     pub async fn record_wakeup(&self, receipt: pb::WakeupReceipt) -> Result<(), TransportError> {
         let BoxTransport::Grpc(pool) = &self.transport else {
             return Err(TransportError::Http {
@@ -386,6 +418,7 @@ impl BoxNode {
                     more_output: body.more_output,
                     error_text: body.error_text,
                     figures: body.figures,
+                    messages: body.messages,
                 })
             }
             BoxTransport::Http(http) => {
@@ -443,6 +476,7 @@ impl BoxNode {
                     more_output: parsed.more_output,
                     error_text: parsed.error_text,
                     figures: parsed.figures,
+                    messages: parsed.messages,
                 })
             }
         }
@@ -483,6 +517,7 @@ impl BoxNode {
                     more_output: body.more_output,
                     error_text: body.error_text,
                     figures: body.figures,
+                    messages: body.messages,
                 })
             }
             BoxTransport::Http(http) => {
@@ -540,6 +575,7 @@ impl BoxNode {
                     more_output: parsed.more_output,
                     error_text: parsed.error_text,
                     figures: parsed.figures,
+                    messages: parsed.messages,
                 })
             }
         }
@@ -881,8 +917,9 @@ impl BoxNode {
                         more_output: body.more_output,
                         error_text: body.error_text,
                         figures: body.figures,
+                        messages: body.messages,
                     };
-                    if outcome.status == "running" {
+                    if matches!(outcome.status.as_str(), "running" | "yielded") {
                         // Keep servicing delegated tool calls for this yielded cell until
                         // the devbox closes the stream on terminal completion/termination.
                         tokio::spawn(async move {

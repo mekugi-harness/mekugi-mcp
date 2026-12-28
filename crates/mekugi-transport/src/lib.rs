@@ -3,11 +3,7 @@ pub mod pb {
     tonic::include_proto!("mekugi.devbox.v1");
 }
 
-#[allow(clippy::result_large_err)]
-pub mod cm_pb {
-    tonic::include_proto!("codex.code_mode.v1");
-}
-
+pub mod cells;
 pub mod box_client;
 pub mod cluster;
 pub mod config;
@@ -55,6 +51,7 @@ mod tests {
                     more_output: false,
                     error_text: None,
                     figures: vec![],
+                    messages: vec![],
                 });
             }
             if req.code.contains("YIELD") {
@@ -66,6 +63,7 @@ Script running with cell ID cell-77".into(),
                     more_output: false,
                     error_text: None,
                     figures: vec![],
+                    messages: vec![],
                 });
             }
             Ok(pb::ExecResponse {
@@ -75,6 +73,7 @@ Script running with cell ID cell-77".into(),
                 more_output: false,
                 error_text: None,
                 figures: vec![],
+                messages: vec![],
             })
         }
 
@@ -90,6 +89,7 @@ Script running with cell ID cell-77".into(),
                 more_output: false,
                 error_text: None,
                 figures: vec![],
+                messages: vec![],
             })
         }
 

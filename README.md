@@ -86,6 +86,9 @@ Supported target schemes: `grpc://`, `grpcs://` (native TLS + optional `ca_cert_
 
 Instead of running `mekugi-devbox` in Docker, you can install it directly on a Linux VPS as a **systemd** service (`Type=notify` with `sd_notify` readiness, watchdog heartbeat, and `KillMode=control-group` so stopping the unit cleanly terminates all agent shells).
 
+Building from source on Linux requires `pkg-config` and OpenSSL headers
+(`libssl-dev` on Debian and Ubuntu). The Docker builders include both.
+
 By default the installer leaves the service **disabled at boot** so you can toggle direct agent control on and off whenever you want:
 
 ```bash
@@ -138,9 +141,28 @@ docker compose -f docker-compose.yml -f docker/devbox/compose.plane.yml \
 
 ## Exposed MCP Tools
 
-- **`exec(code, box=None, yield_time_ms=10000, max_output_tokens=10000)`**: Runs raw JavaScript in Mekugi's V8 isolate (`codex-code-mode-host`) on the target devbox (defaults to `DEFAULT_BOX`), with nested `tools.exec_command` (supporting both shell `cmd` and shell-free `argv` modes, plus optional `stdin` and `env`), `tools.write_stdin`, and `tools.apply_patch`, plus `// @exec: {...}` pragmas and `text()`/`store()`/`load()`/`exit()`/`yield_control()`.
-- **`wait(cell_id, box=None, yield_time_ms=10000, max_output_tokens=10000, terminate=false)`**: Polls or terminates a yielded `exec` cell. Namespaced `<box>:<cell_id>` IDs route automatically.
-- **`list_boxes()`**: Lists all configured devboxes (plus any live Docker Cloud Sandboxes when enabled) with default flag, transport, live status/latency, host metadata (`hostname`, `os`, `arch`, `workdir`), labels, description, and active cell/shell counts.
+- **`exec(code, box?, yield_time_ms?, max_output_tokens?)`** runs JavaScript
+  in Mekugi's V8 isolate on the selected box (default: `DEFAULT_BOX`).
+  Use `tools.exec_command` with a shell `cmd` or shell-free `argv`, optional
+  `stdin` and `env`, plus `tools.write_stdin` and `tools.apply_patch`.
+  Cells support `// @exec: {...}`, `text()`, `store()`, `load()`, `exit()`
+  and `yield_control()`.
+- **`wait(cell_id, box?, yield_time_ms?, max_output_tokens?, terminate?)`**
+  polls or terminates a yielded cell. IDs like `mybox:1` route automatically.
+  Both calls default to 10,000 ms and 10,000 output tokens.
+- **`list_boxes()`** lists devboxes and enabled live Docker Cloud Sandboxes
+  with health, labels, host details and active cell and shell counts.
+- **`switch_project(cwd, box?)`** sets the directory for subsequent calls.
+- **`schedule_wakeup`** wakes an idle Mekugi thread once. Supply a delay
+  (`after`) or timestamp (`at`) and the turn ticket when provided.
+
+Update the MCP server and devbox agents together. Inside `exec`, call
+`tools.send_message_to_user_async({message})` to message the user or
+`tools.request_user_input_async({questions})` to ask without waiting.
+When Mekugi supplies a Gemini turn ticket, include it as `ticket` in the
+same argument object. The default devbox stores these messages for Mekugi,
+even when another box runs the cell. Set the default to the box running
+Mekugi so the reply reaches the right conversation.
 
 For clients already in code mode (calling MCP tools from JavaScript), keep the
 outer client code separate from the inner Devbox script:

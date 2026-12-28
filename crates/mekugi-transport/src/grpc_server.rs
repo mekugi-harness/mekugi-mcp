@@ -31,6 +31,9 @@ pub trait DevboxBackend: Send + Sync + 'static {
         Err(Status::unimplemented("ExecStream is not implemented by this backend"))
     }
     async fn wait(&self, req: pb::WaitRequest) -> Result<pb::WaitResponse, Status>;
+    async fn record_messages(&self, _receipt: pb::UserMessages) -> Result<(), Status> {
+        Err(Status::unimplemented("This devbox cannot record messages"))
+    }
     async fn record_wakeup(&self, _receipt: pb::WakeupReceipt) -> Result<(), Status> {
         Err(Status::unimplemented("This devbox cannot record wake-ups"))
     }
@@ -102,6 +105,15 @@ impl<B: DevboxBackend> DevboxAgent for DevboxAgentService<B> {
         self.authorize(&request)?;
         let resp = self.backend.wait(request.into_inner()).await?;
         Ok(Response::new(resp))
+    }
+
+    async fn record_messages(
+        &self,
+        request: Request<pb::UserMessages>,
+    ) -> Result<Response<pb::RecordMessagesResponse>, Status> {
+        self.authorize(&request)?;
+        self.backend.record_messages(request.into_inner()).await?;
+        Ok(Response::new(pb::RecordMessagesResponse {}))
     }
 
     async fn record_wakeup(

@@ -40,6 +40,7 @@ fn outcome_to_py(py: Python<'_>, out: ExecOutcome) -> PyResult<Py<PyAny>> {
     d.set_item("more_output", out.more_output)?;
     d.set_item("error_text", out.error_text)?;
     d.set_item("figures", out.figures)?;
+    d.set_item("messages", out.messages)?;
     Ok(d.into_any().unbind())
 }
 
@@ -171,6 +172,20 @@ impl PyClusterTransport {
     #[getter]
     fn sbx_enabled(&self) -> bool {
         self.manager.sbx_enabled()
+    }
+
+    fn record_messages<'py>(
+        &self,
+        py: Python<'py>,
+        ticket: String,
+        items: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let node = self.manager.resolve_box(None).map_err(map_transport_err)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            node.record_messages(crate::pb::UserMessages { ticket, items })
+                .await
+                .map_err(map_transport_err)
+        })
     }
 
     fn record_wakeup<'py>(

@@ -7,6 +7,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     git \
     jq \
+    libssl-dev \
+    patchelf \
     pkg-config \
     unzip \
     && rm -rf /var/lib/apt/lists/*
