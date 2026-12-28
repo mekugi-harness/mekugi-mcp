@@ -266,7 +266,7 @@ async fn test_rust_devbox_multi_box_cluster_e2e() {
         .await
         .unwrap()
         .expect("docs should be returned from alpha");
-    assert_eq!(docs.source_ref, "rust-e2e-rev");
+    assert_eq!(docs.source_ref, "compiled-codex-tools");
 
     // 4. Default box exec + apply_patch + exec_command
     let default_out = cluster

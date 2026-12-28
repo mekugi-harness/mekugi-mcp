@@ -6,13 +6,13 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
-use codex_code_mode::{CodeModeNestedToolCall, GrpcCodeModeSessionProvider, ToolDefinition};
+use codex_code_mode::{CodeModeNestedToolCall, GrpcCodeModeSessionProvider};
 use codex_code_mode::{CodeModeSessionProvider, ProcessOwnedGrpcCodeModeSessionProvider};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::box_client::ExecOutcome;
-use crate::cells::{BoxTools, Cells, MAX_CELL_YIELD_TIME_MS, tool};
+use crate::cells::{BoxTools, Cells, MAX_CELL_YIELD_TIME_MS};
 use crate::sbx::client::{SandboxRecord, SbxClient};
 use crate::sbx::preamble::{SBX_TOOL_NAME, inject_sbx_preamble};
 
@@ -191,7 +191,7 @@ impl SbxSandboxSession {
                 &prepared,
                 Some(yield_time_ms),
                 Some(max_output_tokens),
-                build_sandbox_tool_definitions(),
+                crate::mekugi_contract::sandbox_nested_tool_definitions(),
                 Box::new(tools),
             )
             .await
@@ -222,85 +222,6 @@ impl SbxSandboxSession {
         }
         self.process_sessions.lock().await.clear();
     }
-}
-
-fn build_sandbox_tool_definitions() -> Vec<ToolDefinition> {
-    let exec_schema = json!({
-        "type": "object",
-        "properties": {
-            "cmd": {"type": "string"},
-            "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1},
-            "stdin": {"type": "string"},
-            "env": {"type": "object", "additionalProperties": {"type": "string"}},
-            "workdir": {"type": "string"},
-            "shell": {"type": "string"},
-            "login": {"type": "boolean"},
-            "tty": {"type": "boolean"},
-            "background": {"type": "boolean"},
-            "timeout_ms": {"type": "number"},
-            "yield_time_ms": {"type": "number"},
-            "max_output_tokens": {"type": "number"}
-        }
-    });
-    let wait_command_schema = json!({
-        "type": "object",
-        "properties": {
-            "session_ids": {"type": "array", "items": {"type": "number"}, "minItems": 1},
-            "wait_mode": {"type": "string", "enum": ["any", "all"]},
-            "max_output_tokens": {"type": "number"}
-        },
-        "required": ["session_ids"]
-    });
-    let write_stdin_schema = json!({
-        "type": "object",
-        "properties": {
-            "session_id": {"type": "number"},
-            "chars": {"type": "string", "description": "Nonempty input for the terminal."},
-            "max_output_tokens": {"type": "number"}
-        },
-        "required": ["session_id", "chars"]
-    });
-    let sbx_schema = json!({
-        "type": "object",
-        "properties": {
-            "op": {"type": "string"}
-        },
-        "required": ["op"],
-        "additionalProperties": true
-    });
-
-    vec![
-        tool(
-            "exec_command",
-            "Runs a command inside the Docker Cloud Sandbox to exit or hand off once. Use wait_command to synchronize.",
-            Some(exec_schema),
-            true,
-        ),
-        tool(
-            "wait_command",
-            "Wait for one or more running sandbox process sessions to exit (any or all) and return their output.",
-            Some(wait_command_schema),
-            false,
-        ),
-        tool(
-            "write_stdin",
-            "Writes nonempty characters to a running interactive sandbox process session and returns recent output. Use wait_command to wait for completion.",
-            Some(write_stdin_schema),
-            false,
-        ),
-        tool(
-            "apply_patch",
-            "Applies a Codex patch inside the Docker Cloud Sandbox.",
-            None,
-            false,
-        ),
-        tool(
-            SBX_TOOL_NAME,
-            "Docker Cloud Sandboxes lifecycle API.",
-            Some(sbx_schema),
-            false,
-        ),
-    ]
 }
 
 struct SandboxTools {

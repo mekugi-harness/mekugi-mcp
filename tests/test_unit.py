@@ -15,8 +15,8 @@ from mekugi_mcp.auth import build_google_auth_provider, enforce_allowed_email, p
 from mekugi_mcp.code_mode_docs import (
     EXEC_TOOL_DESCRIPTION,
     WAIT_TOOL_DESCRIPTION,
-    ExtractedCodeModeDocs,
-    render_tool_descriptions,
+    resolve_mcp_tool_descriptions,
+    resolve_mcp_tool_specs,
 )
 from mekugi_mcp.schema_sanitizer import (
     FORBIDDEN_SCHEMA_KEYS,
@@ -27,40 +27,16 @@ from mekugi_mcp.server import create_mcp_server
 
 
 def test_exec_tool_docs_include_argv_stdin_env() -> None:
-    for desc in (
-        EXEC_TOOL_DESCRIPTION,
-        render_tool_descriptions(
-            ExtractedCodeModeDocs(
-                source_repo="mekugi-harness/mekugi",
-                source_ref="test-ref",
-                exec_description_template="Run JS {{ default_exec_yield_time_ms }} {{ image_helper }}",
-                wait_description_template="Wait on cell",
-                image_helper_description="img",
-            )
-        )[0],
-    ):
-        assert "argv: [string, ...string[]]" in desc
-        assert "stdin?: string" in desc
-        assert "env?: Record<string, string>" in desc
+    assert "argv" in EXEC_TOOL_DESCRIPTION
+    assert "stdin" in EXEC_TOOL_DESCRIPTION
+    assert "env" in EXEC_TOOL_DESCRIPTION
 
 
 def test_exec_tool_docs_include_code_mode_client_example() -> None:
-    for desc in (
-        EXEC_TOOL_DESCRIPTION,
-        render_tool_descriptions(
-            ExtractedCodeModeDocs(
-                source_repo="mekugi-harness/mekugi",
-                source_ref="test-ref",
-                exec_description_template="Run JS",
-                wait_description_template="Wait on cell",
-                image_helper_description="img",
-            )
-        )[0],
-    ):
-        assert "For clients already in code mode" in desc
-        assert 'text(await tools.exec_command(${JSON.stringify({ cmd })}));' in desc
-        assert "text(await tools.mcp__Devbox__exec({ code }));" in desc
-        assert "For native MCP clients" in desc
+    assert "For clients already in code mode" in EXEC_TOOL_DESCRIPTION
+    assert 'text(await tools.exec_command(${JSON.stringify({ cmd })}));' in EXEC_TOOL_DESCRIPTION
+    assert "text(await tools.mcp__Devbox__exec({ code }));" in EXEC_TOOL_DESCRIPTION
+    assert "For native MCP clients" in EXEC_TOOL_DESCRIPTION
 
 
 def test_sanitize_gemini_schema_strips_forbidden_keys() -> None:
@@ -222,29 +198,12 @@ async def test_mcp_http_oauth_discovery_protection_and_callback(
 
 
 @pytest.mark.asyncio
-async def test_mcp_refreshes_tool_descriptions_after_devbox_recovers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("CODE_MODE_DOCS_PATH", raising=False)
-    from mekugi_mcp import server as server_mod
-
-    monkeypatch.setattr(server_mod, "DOCS_RETRY_BACKOFF_S", 0.0)
-    state: dict[str, tuple[str, str, str] | None] = {"live": None}
-
-    async def _fake_fetch(**_kwargs: object) -> tuple[str, str, str] | None:
-        return state["live"]
-
-    monkeypatch.setattr(server_mod, "fetch_devbox_tool_descriptions", _fake_fetch)
-
+async def test_mcp_serves_canonical_compiled_tool_descriptions() -> None:
     mcp = create_mcp_server(devbox_url="http://127.0.0.1:9", use_env_auth=False)
     async with Client(mcp) as client:
-        before = {t.name: t.description for t in await client.list_tools()}
-        assert "Upgraded Mekugi exec" not in (before["exec"] or "")
-
-        state["live"] = ("Upgraded Mekugi exec", "Upgraded Mekugi wait", "rev-2")
-        after = {t.name: t.description for t in await client.list_tools()}
-        assert after["exec"] == "Upgraded Mekugi exec"
-        assert after["wait"] == "Upgraded Mekugi wait"
+        by_name = {t.name: t.description for t in await client.list_tools()}
+    assert by_name["exec"] == EXEC_TOOL_DESCRIPTION
+    assert by_name["wait"] == WAIT_TOOL_DESCRIPTION
 
 
 
@@ -309,107 +268,29 @@ def test_code_mode_docs_include_sbx_only_when_enabled():
     assert "sbx.delete(" in exec_on
 
 
-@pytest.mark.asyncio
-async def test_code_mode_docs_paths_render_nested_tools_and_sbx(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from mekugi_mcp.code_mode_docs import (
-        CODE_MODE_CLIENT_EXAMPLE,
-        SBX_HELPER_SECTION,
-        fetch_devbox_tool_descriptions,
-        resolve_mcp_tool_descriptions,
-    )
-
-    monkeypatch.delenv("CODE_MODE_DOCS_PATH", raising=False)
-    docs_payload = {
-        "source_repo": "mekugi-harness/mekugi",
-        "source_ref": "rev-static",
-        "exec_description_template": "Run JS {{ default_exec_yield_time_ms }} {{ image_helper }}",
-        "wait_description_template": "Wait on cell",
-        "image_helper_description": "img",
-    }
-    docs_file = tmp_path / "docs.json"
-    docs_file.write_text(json.dumps(docs_payload), encoding="utf-8")
-
-    class _StubTransport:
-        async def fetch_code_mode_docs(self, _box: object, _timeout_ms: int) -> dict[str, str]:
-            return {**docs_payload, "source_ref": "rev-live"}
-
-    for sbx_enabled in (False, True):
-        fallback_exec, _, fallback_ref = resolve_mcp_tool_descriptions(sbx_enabled=sbx_enabled)
-        assert fallback_ref is None
-
-        static_exec, static_wait, static_ref = resolve_mcp_tool_descriptions(
-            docs_path=str(docs_file),
-            sbx_enabled=sbx_enabled,
-        )
-        assert static_ref == "rev-static"
-        assert "terminate: true" in static_wait
-
-        live = await fetch_devbox_tool_descriptions(
-            cluster_transport=_StubTransport(),
-            sbx_enabled=sbx_enabled,
-        )
-        assert live is not None
-        live_exec, live_wait, live_ref = live
-        assert live_ref == "rev-live"
-        assert live_wait == static_wait
-
-        for desc in (fallback_exec, static_exec, live_exec):
-            assert "tools.exec_command(" in desc
-            assert "tools.write_stdin(" in desc
-            assert "tools.apply_patch(" in desc
-            assert CODE_MODE_CLIENT_EXAMPLE in desc
-            if sbx_enabled:
-                assert SBX_HELPER_SECTION in desc
-            else:
-                assert SBX_HELPER_SECTION not in desc
-
-    mcp = create_mcp_server(
-        devbox_url="http://127.0.0.1:9",
-        use_env_auth=False,
-        docs_path=str(docs_file),
-    )
-    async with Client(mcp) as client:
-        by_name = {t.name: t for t in await client.list_tools()}
-
-    exec_desc = by_name["exec"].description or ""
-    assert "tools.exec_command(" in exec_desc
-    assert "tools.write_stdin(" in exec_desc
-    assert "tools.apply_patch(" in exec_desc
-    assert CODE_MODE_CLIENT_EXAMPLE in exec_desc
-
-
 def test_exec_tool_docs_match_mekugi_code_mode_contract() -> None:
-    for desc in (
-        EXEC_TOOL_DESCRIPTION,
-        render_tool_descriptions(
-            ExtractedCodeModeDocs(
-                source_repo="mekugi-harness/mekugi",
-                source_ref="test-ref",
-                exec_description_template="Run JS {{ default_exec_yield_time_ms }} {{ image_helper }}",
-                wait_description_template="Wait on cell",
-                image_helper_description="img",
-            )
-        )[0],
+    specs = resolve_mcp_tool_specs(sbx_enabled=False)
+    desc = specs["exec_description"]
+    assert "view_image" not in desc
+    for token in (
+        "exec_command",
+        "wait_command",
+        "write_stdin",
+        "terminate",
+        "apply_patch",
+        "mfinspect",
+        "mcat",
+        "msymbol",
+        "mrun",
+        "request_user_input_async",
+        "send_message_to_user_async",
+        "mekugi:figure/",
     ):
-        assert "tools.view_image(" not in desc
-        for token in (
-            "tools.wait_command(",
-            "terminate?: boolean",
-            "use `wait_command` instead",
-            "mfinspect",
-            "mcat",
-            "msymbol",
-            "mrun",
-            "await tools.request_user_input_async(",
-            "await tools.send_message_to_user_async(",
-            "mekugi:figure/",
-        ):
-            assert token in desc
-        assert "tools.write_stdin({ session_id: number, chars?: string, yield_time_ms?" not in desc
-    assert "tools.wait_command" in WAIT_TOOL_DESCRIPTION
-    assert "poll `tools.write_stdin`" not in WAIT_TOOL_DESCRIPTION
+        assert token in desc
+    assert "cell_id" in specs["wait_description"]
+    assert "RFC 3339" in specs["schedule_wakeup_description"]
+    assert "after" in specs["schedule_wakeup_params"]
+    assert "cwd" in specs["switch_project_params"]
 
 
 @pytest.mark.asyncio
@@ -616,18 +497,9 @@ def test_tool_descriptions_lead_with_devbox_routing_summary() -> None:
     from mekugi_mcp.code_mode_docs import EXEC_SUMMARY_LINE, WAIT_SUMMARY_LINE
     from mekugi_mcp.server import LIST_BOXES_DESCRIPTION, SERVER_INSTRUCTIONS
 
-    assert EXEC_TOOL_DESCRIPTION.splitlines()[0] == EXEC_SUMMARY_LINE
-    exec_desc, wait_desc = render_tool_descriptions(
-        ExtractedCodeModeDocs(
-            source_repo="mekugi-harness/mekugi",
-            source_ref="test-ref",
-            exec_description_template="Run JavaScript code to orchestrate/compose tool calls\n- Keep stdout attached.",
-            wait_description_template="- Use `wait` only after `exec` yields.",
-            image_helper_description="img",
-        )
-    )
+    exec_desc, wait_desc, source_ref = resolve_mcp_tool_descriptions(sbx_enabled=False)
+    assert source_ref == "compiled-codex-tools"
     assert exec_desc.splitlines()[0] == EXEC_SUMMARY_LINE
-    assert "- Keep stdout attached." in exec_desc
     assert wait_desc.splitlines()[0] == WAIT_SUMMARY_LINE
     assert "remote Linux/macOS devbox hosts and Docker sandboxes" in LIST_BOXES_DESCRIPTION
-    assert "running shell commands" in SERVER_INSTRUCTIONS
+    assert "V8 code-mode runtime" in SERVER_INSTRUCTIONS

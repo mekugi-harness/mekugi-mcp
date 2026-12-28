@@ -1,11 +1,9 @@
 use crate::apply_patch::apply_patch;
 use crate::pty_manager::{ExecCommandMode, ExecCommandOptions, ProcessManager, WaitMode};
-use codex_code_mode::{
-    CodeModeNestedToolCall, GrpcCodeModeSessionProvider, ToolDefinition, execute_fs_op,
-};
+use codex_code_mode::{CodeModeNestedToolCall, GrpcCodeModeSessionProvider, execute_fs_op};
 use mekugi_transport::box_client::ExecOutcome;
 pub use mekugi_transport::cells::MAX_CELL_YIELD_TIME_MS;
-use mekugi_transport::cells::{BoxTools, Cells, tool};
+use mekugi_transport::cells::{BoxTools, Cells};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -25,94 +23,6 @@ pub type DelegatedToolHandler = Arc<
         + Send
         + Sync,
 >;
-
-fn build_nested_tool_definitions() -> Vec<ToolDefinition> {
-    let exec_schema = json!({
-        "type": "object",
-        "properties": {
-            "cmd": {"type": "string", "description": "Shell command to execute inside the devbox (mutually exclusive with argv)."},
-            "argv": {
-                "type": "array",
-                "items": {"type": "string"},
-                "minItems": 1,
-                "description": "Direct executable and arguments spawned without a shell (mutually exclusive with cmd; argv[0] resolves via PATH)."
-            },
-            "stdin": {"type": "string", "description": "Optional raw UTF-8 bytes written to child stdin before closing EOF immediately."},
-            "env": {
-                "type": "object",
-                "additionalProperties": {"type": "string"},
-                "description": "Optional environment variable overrides for the spawned process."
-            },
-            "workdir": {"type": "string", "description": "Optional working directory (defaults to the devbox's configured working directory)."},
-            "shell": {"type": "string", "description": "Optional shell executable for cmd mode (defaults to /bin/bash)."},
-            "login": {"type": "boolean", "description": "Run shell with -l login semantics in cmd mode (default true)."},
-            "tty": {"type": "boolean", "description": "True opens an interactive PTY. Send input with write_stdin (default false)."},
-            "background": {"type": "boolean", "description": "Start the command and immediately return its session ID without waiting (default false)."},
-            "timeout_ms": {"type": "number", "description": "Optional process timeout in ms; terminates the command if it has not exited."},
-            "yield_time_ms": {"type": "number", "description": "How long to wait in ms before returning a running session ID (default 10000)."},
-            "max_output_tokens": {"type": "number", "description": "Maximum output tokens to return (default 10000)."}
-        },
-        "oneOf": [
-            {"required": ["cmd"]},
-            {"required": ["argv"]}
-        ]
-    });
-    let wait_command_schema = json!({
-        "type": "object",
-        "properties": {
-            "session_ids": {
-                "type": "array",
-                "items": {"type": "number"},
-                "minItems": 1,
-                "description": "One or more running shell session IDs to wait for."
-            },
-            "wait_mode": {
-                "type": "string",
-                "enum": ["any", "all"],
-                "description": "Wait until 'any' (default) or 'all' listed sessions exit."
-            },
-            "max_output_tokens": {"type": "number", "description": "Maximum output tokens to return (default 10000)."}
-        },
-        "required": ["session_ids"]
-    });
-    let write_stdin_schema = json!({
-        "type": "object",
-        "properties": {
-            "session_id": {"type": "number", "description": "Identifier of the running shell session."},
-            "chars": {"type": "string", "description": "Nonempty input for the terminal (omitted only when terminate is true)."},
-            "max_output_tokens": {"type": "number", "description": "Maximum output tokens to return (default 10000)."},
-            "terminate": {"type": "boolean", "description": "Terminate the running shell session and return any buffered output (default false)."}
-        },
-        "required": ["session_id"]
-    });
-
-    vec![
-        tool(
-            "exec_command",
-            "Runs a command in a shell (cmd) or directly without a shell (argv, with optional stdin and env) to exit or hand off once. Use wait_command to synchronize.",
-            Some(exec_schema),
-            true,
-        ),
-        tool(
-            "wait_command",
-            "Wait for one or more running exec_command shell sessions to exit (any or all) and return their output.",
-            Some(wait_command_schema),
-            false,
-        ),
-        tool(
-            "write_stdin",
-            "Writes nonempty characters to an existing interactive exec_command session and returns recent output, or terminates it when terminate is true. Use wait_command to wait for completion.",
-            Some(write_stdin_schema),
-            false,
-        ),
-        tool(
-            "apply_patch",
-            "Applies a Codex patch (*** Begin Patch ... *** End Patch) to files in the devbox.",
-            None,
-            false,
-        ),
-    ]
-}
 
 pub struct HostSupervisor {
     binary_path: Option<PathBuf>,
@@ -296,10 +206,10 @@ impl CodeModeHostClient {
         delegated_handler: Option<DelegatedToolHandler>,
         workdir_override: Option<PathBuf>,
     ) -> Result<ExecOutcome, String> {
-        let mut enabled = build_nested_tool_definitions();
+        let mut enabled = mekugi_transport::mekugi_contract::devbox_nested_tool_definitions();
         for name in extra_tools {
             if !enabled.iter().any(|t| t.name == name) {
-                enabled.push(tool(
+                enabled.push(mekugi_transport::cells::tool(
                     &name,
                     "Delegated control-plane tool.",
                     Some(json!({"type":"object","additionalProperties":true})),
@@ -661,7 +571,7 @@ mod tests {
 
     #[test]
     fn test_nested_exec_command_schema_supports_argv_stdin_env() {
-        let defs = build_nested_tool_definitions();
+        let defs = mekugi_transport::mekugi_contract::devbox_nested_tool_definitions();
         let exec_def = defs.iter().find(|d| d.name == "exec_command").unwrap();
         let schema = exec_def.input_schema.as_ref().unwrap();
         assert!(schema.get("required").is_none());

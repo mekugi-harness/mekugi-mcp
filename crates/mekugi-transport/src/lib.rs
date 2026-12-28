@@ -8,6 +8,7 @@ pub mod box_client;
 pub mod cluster;
 pub mod config;
 pub mod grpc_server;
+pub mod mekugi_contract;
 pub mod routing;
 pub mod sbx;
 

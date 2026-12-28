@@ -325,6 +325,56 @@ fn parse_cell_route(
         .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
+#[pyfunction]
+#[pyo3(signature = (default_exec_yield_time_ms=10_000, sbx_enabled=false))]
+fn canonical_mcp_tool_specs<'py>(
+    py: Python<'py>,
+    default_exec_yield_time_ms: u64,
+    sbx_enabled: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let specs = crate::mekugi_contract::render_mcp_tool_specs(
+        default_exec_yield_time_ms,
+        sbx_enabled,
+    );
+    let out = PyDict::new(py);
+    out.set_item("exec_description", specs.exec_description)?;
+    out.set_item("wait_description", specs.wait_description)?;
+    out.set_item("schedule_wakeup_description", specs.schedule_wakeup_description)?;
+    let wakeup_params = PyDict::new(py);
+    for (k, v) in specs.schedule_wakeup_params {
+        wakeup_params.set_item(k, v)?;
+    }
+    out.set_item("schedule_wakeup_params", wakeup_params)?;
+    out.set_item("switch_project_description", specs.switch_project_description)?;
+    let switch_params = PyDict::new(py);
+    for (k, v) in specs.switch_project_params {
+        switch_params.set_item(k, v)?;
+    }
+    out.set_item("switch_project_params", switch_params)?;
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (after=None, at=None, reason=None))]
+fn validate_schedule_wakeup_args(
+    after: Option<String>,
+    at: Option<String>,
+    reason: Option<String>,
+) -> PyResult<(String, Option<String>)> {
+    let mut map = serde_json::Map::new();
+    if let Some(v) = after {
+        map.insert("after".to_string(), serde_json::Value::String(v));
+    }
+    if let Some(v) = at {
+        map.insert("at".to_string(), serde_json::Value::String(v));
+    }
+    if let Some(v) = reason {
+        map.insert("reason".to_string(), serde_json::Value::String(v));
+    }
+    crate::mekugi_contract::validate_schedule_wakeup_args(serde_json::Value::Object(map))
+        .map_err(PyValueError::new_err)
+}
+
 #[pymodule]
 pub fn _transport(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Ensure pyo3-async-runtimes uses our multi-threaded Tokio runtime.
@@ -332,5 +382,7 @@ pub fn _transport(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyClusterTransport>()?;
     m.add_function(wrap_pyfunction!(format_cell_id, m)?)?;
     m.add_function(wrap_pyfunction!(parse_cell_route, m)?)?;
+    m.add_function(wrap_pyfunction!(canonical_mcp_tool_specs, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_schedule_wakeup_args, m)?)?;
     Ok(())
 }

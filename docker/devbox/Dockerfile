@@ -70,8 +70,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     DEVBOX_PORT=8080 \
     DEVBOX_GRPC_ADDR=0.0.0.0:50052 \
     CODE_MODE_HOST_BIN=/usr/local/bin/codex-code-mode-host \
-    CODE_MODE_HOST_TARGET=127.0.0.1:50051 \
-    CODE_MODE_DOCS_PATH=/usr/local/share/mekugi/code-mode-docs.json
+    CODE_MODE_HOST_TARGET=127.0.0.1:50051
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -101,17 +100,6 @@ RUN --mount=type=secret,id=GITHUB_TOKEN \
 
 USER root
 COPY --from=rust-builder /usr/local/bin/mekugi-devbox /usr/local/bin/mekugi-devbox
-RUN set -eu; \
-    rev="$(tr -d '[:space:]' < /usr/local/share/mekugi/SOURCE_REVISION)"; \
-    base="https://raw.githubusercontent.com/${MEKUGI_REPO}/${rev}"; \
-    curl -fsSL "${base}/codex-rs/code-mode-protocol/src/description.rs" -o /tmp/description.rs; \
-    /usr/local/bin/mekugi-devbox --extract-docs \
-      --repo "${MEKUGI_REPO}" \
-      --ref "${rev}" \
-      --source-file /tmp/description.rs \
-      --output /usr/local/share/mekugi/code-mode-docs.json; \
-    rm -f /tmp/description.rs
-
 USER ubuntu
 WORKDIR /workspace
 

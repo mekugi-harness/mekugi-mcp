@@ -1,6 +1,5 @@
 mod apply_patch;
 mod code_mode_client;
-mod docs;
 #[cfg(test)]
 mod fs_ops;
 mod local_state;
@@ -18,7 +17,6 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use mekugi_transport::box_client::CodeModeDocs;
 use mekugi_transport::grpc_server::{DevboxBackend, RunningGrpcServer};
 use mekugi_transport::pb;
 use serde::Deserialize;
@@ -29,7 +27,6 @@ use tonic::{Status, Streaming};
 use tracing::{error, info, warn};
 
 use crate::code_mode_client::{CodeModeHostClient, HostSupervisor, MAX_CELL_YIELD_TIME_MS};
-use crate::docs::{load_extracted_docs_file, parse_description_rs};
 use crate::local_state::{
     ActiveCellMeta, extract_command_summary, now_unix_ms, record_exec_history,
     spawn_local_control_socket, store_local_figures, write_active_cells_snapshot,
@@ -39,7 +36,6 @@ use crate::local_state::{
 struct AppState {
     client: Arc<CodeModeHostClient>,
     expected_token: Option<String>,
-    extracted_docs: Option<CodeModeDocs>,
     hostname: String,
     os: String,
     arch: String,
@@ -362,15 +358,13 @@ impl DevboxBackend for AppState {
     }
 
     async fn get_code_mode_docs(&self) -> Result<pb::GetCodeModeDocsResponse, Status> {
-        let Some(d) = &self.extracted_docs else {
-            return Err(Status::not_found("Extracted code-mode docs not available"));
-        };
+        let d = mekugi_transport::mekugi_contract::canonical_code_mode_docs(10_000);
         Ok(pb::GetCodeModeDocsResponse {
-            source_repo: d.source_repo.clone(),
-            source_ref: d.source_ref.clone(),
-            exec_description_template: d.exec_description_template.clone(),
-            wait_description_template: d.wait_description_template.clone(),
-            image_helper_description: d.image_helper_description.clone(),
+            source_repo: d.source_repo,
+            source_ref: d.source_ref,
+            exec_description_template: d.exec_description_template,
+            wait_description_template: d.wait_description_template,
+            image_helper_description: d.image_helper_description,
         })
     }
 }
@@ -478,12 +472,7 @@ async fn http_docs(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     state.authorize_http(&headers)?;
-    let Some(docs) = &state.extracted_docs else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": "Extracted code-mode docs not available"})),
-        ));
-    };
+    let docs = mekugi_transport::mekugi_contract::canonical_code_mode_docs(10_000);
     Ok(Json(serde_json::to_value(docs).unwrap_or_default()))
 }
 
@@ -494,81 +483,6 @@ fn read_hostname() -> String {
         .filter(|s| !s.is_empty())
         .or_else(|| env::var("HOSTNAME").ok())
         .unwrap_or_else(|| "unknown".into())
-}
-
-fn maybe_run_extract_docs(args: &[String]) -> Option<Result<(), String>> {
-    if !args.iter().any(|a| a == "--extract-docs") {
-        return None;
-    }
-    let mut repo = "mekugi-harness/mekugi".to_owned();
-    let mut ref_val: Option<String> = None;
-    let mut source_file: Option<PathBuf> = None;
-    let mut output: Option<PathBuf> = None;
-
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--extract-docs" => i += 1,
-            "--repo" if i + 1 < args.len() => {
-                repo = args[i + 1].clone();
-                i += 2;
-            }
-            "--ref" if i + 1 < args.len() => {
-                ref_val = Some(args[i + 1].trim().to_owned());
-                i += 2;
-            }
-            "--ref-file" if i + 1 < args.len() => {
-                match fs::read_to_string(&args[i + 1]) {
-                    Ok(s) => ref_val = Some(s.trim().to_owned()),
-                    Err(e) => return Some(Err(format!("Failed to read ref-file: {e}"))),
-                }
-                i += 2;
-            }
-            "--source-file" if i + 1 < args.len() => {
-                source_file = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--output" if i + 1 < args.len() => {
-                output = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            other => return Some(Err(format!("Unknown argument: {other}"))),
-        }
-    }
-
-    let Some(out_path) = output else {
-        return Some(Err("--output is required for --extract-docs".into()));
-    };
-    let Some(src_path) = source_file else {
-        return Some(Err("--source-file is required for --extract-docs".into()));
-    };
-    let source = match fs::read_to_string(&src_path) {
-        Ok(s) => s,
-        Err(e) => return Some(Err(format!("Failed to read source file: {e}"))),
-    };
-    let source_ref = ref_val.unwrap_or_else(|| "local".into());
-    let parsed = match parse_description_rs(&source, &repo, &source_ref) {
-        Ok(d) => d,
-        Err(e) => return Some(Err(e)),
-    };
-    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty())
-        && let Err(e) = fs::create_dir_all(parent)
-    {
-        return Some(Err(format!("Failed to create output dir: {e}")));
-    }
-    let json_text = match serde_json::to_string_pretty(&parsed) {
-        Ok(s) => format!("{s}
-"),
-        Err(e) => return Some(Err(e.to_string())),
-    };
-    if let Err(e) = fs::write(&out_path, json_text) {
-        return Some(Err(format!("Failed to write output: {e}")));
-    }
-    println!(
-        "Extracted Mekugi code-mode docs from {repo}@{source_ref} -> {}",
-        out_path.display()
-    );
-    Some(Ok(()))
 }
 
 async fn shutdown_signal() {
@@ -594,14 +508,6 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() {
-    let args: Vec<String> = env::args().collect();
-    if let Some(res) = maybe_run_extract_docs(&args) {
-        if let Err(e) = res {
-            eprintln!("error: {e}");
-            std::process::exit(1);
-        }
-        return;
-    }
 
     let filter = env::var("LOG_LEVEL").unwrap_or_else(|_| "info".into());
     tracing_subscriber::fmt()
@@ -628,14 +534,6 @@ async fn main() {
             "DEVBOX_INTERNAL_TOKEN is unset; HTTP and gRPC endpoints will accept unauthenticated requests"
         );
     }
-    let docs_path = env::var("CODE_MODE_DOCS_PATH")
-        .unwrap_or_else(|_| "/usr/local/share/mekugi/code-mode-docs.json".into());
-    let extracted_docs = if docs_path.trim().is_empty() {
-        None
-    } else {
-        load_extracted_docs_file(&PathBuf::from(docs_path))
-    };
-
     let grpc_listen = env::var("DEVBOX_GRPC_ADDR").unwrap_or_else(|_| "0.0.0.0:50052".into());
     let http_host = env::var("DEVBOX_HOST").unwrap_or_else(|_| "0.0.0.0".into());
     let http_port = env::var("DEVBOX_PORT").unwrap_or_else(|_| "8080".into());
@@ -677,7 +575,6 @@ async fn main() {
     let state = Arc::new(AppState {
         client: client.clone(),
         expected_token: expected_token.clone(),
-        extracted_docs,
         hostname: read_hostname(),
         os: env::consts::OS.to_owned(),
         arch: env::consts::ARCH.to_owned(),

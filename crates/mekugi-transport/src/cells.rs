@@ -163,27 +163,7 @@ impl Cells {
         tools: Box<dyn BoxTools>,
     ) -> Result<ExecOutcome, String> {
         let parsed = cm::parse_exec_source(code)?;
-        for (name, description, field, schema) in [
-            (
-                ASK,
-                "Ask questions mid-turn. Returns {ids:[...]}.",
-                "questions",
-                json!({"type":"array","minItems":1,"items":{"type":"object"}}),
-            ),
-            (
-                MESSAGE,
-                "Message the user mid-turn.",
-                "message",
-                json!({"type":"string"}),
-            ),
-        ] {
-            let input = json!({
-                "type":"object",
-                "required":[field],
-                "properties":{(field):schema,"ticket":{"type":"string"}}
-            });
-            enabled_tools.push(tool(name, description, Some(input), false));
-        }
+        enabled_tools.extend(crate::mekugi_contract::async_user_tool_definitions());
         let request = cm::ExecuteRequest {
             tool_call_id: format!("call-{}", Uuid::new_v4().simple()),
             enabled_tools,

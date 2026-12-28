@@ -14,23 +14,19 @@ import json
 import logging
 import os
 import re
-import time
 import uuid
 from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
 
 import uvicorn
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
-from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
-from fastmcp.tools.base import Tool
 from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from mekugi_mcp._transport import ClusterTransport
+from mekugi_mcp._transport import ClusterTransport, validate_schedule_wakeup_args
 from mekugi_mcp.auth import (
     build_google_auth_provider,
     enforce_allowed_email,
@@ -39,8 +35,7 @@ from mekugi_mcp.auth import (
 from mekugi_mcp.code_mode_docs import (
     DEFAULT_CELL_YIELD_TIME_MS,
     MAX_CELL_YIELD_TIME_MS,
-    fetch_devbox_tool_descriptions,
-    resolve_mcp_tool_descriptions,
+    resolve_mcp_tool_specs,
 )
 from mekugi_mcp.schema_sanitizer import GeminiSchemaSanitizerMiddleware
 
@@ -89,17 +84,14 @@ def _store_figures(figures: Sequence[str], figure_dir: Path) -> str:
         )
     return "\n".join(lines)
 
-DOCS_REFRESH_TTL_S = 30.0
-DOCS_RETRY_BACKOFF_S = 10.0
+_DEFAULT_CANONICAL_SPECS = resolve_mcp_tool_specs(sbx_enabled=False)
+_WAKEUP_PARAMS: dict[str, str] = _DEFAULT_CANONICAL_SPECS["schedule_wakeup_params"]
+_SWITCH_PARAMS: dict[str, str] = _DEFAULT_CANONICAL_SPECS["switch_project_params"]
 
-SERVER_INSTRUCTIONS = """You are connected to one or more persistent remote Linux/macOS devboxes and Docker sandboxes for running shell commands, reading/editing repository and system files, running git/tests/builds, debugging, and deploying services via Mekugi's V8 code-mode runtime (`codex-code-mode-host`).
-Use `list_boxes` to inspect available devboxes, their health, labels, and default selection.
-Use `exec` to run JavaScript that uses global `fs`/`utils`, `figure(spec)`, and nested `tools` (`exec_command`, `wait_command`, `write_stdin`, `apply_patch`) in the target box's default working directory (check `list_boxes` for configured `workdir`, or pass `workdir` explicitly).
-Pass optional `box` to `exec` to target a specific machine (omitting `box` routes to the server's default box).
-Always pass values you want returned to `text(...)`. When `figure(spec)` prints `[Figure: <title>](mekugi:figure/<id>)`, include that link on its own line in your reply.
-For a running shell `session_id`, use `tools.wait_command` inside `exec` to wait for exit and `tools.write_stdin` only to send nonempty interactive input (or `terminate: true`).
-If a script yields with a `cell_id`, continue or terminate it with `wait` (`cell_id` must be a string; namespaced `<box>:<cell_id>` IDs route automatically).
-For a user-requested future check, use `schedule_wakeup` instead of sleeping or polling (after a delay or at an RFC 3339 timestamp), and `switch_project` to move this thread to another absolute project directory."""
+SERVER_INSTRUCTIONS = """Remote devbox and Docker sandbox bridge for Mekugi's V8 code-mode runtime.
+Use `list_boxes` to inspect configured machines, health, labels, and default selection.
+Pass optional `box` to `exec`, `wait`, or `switch_project` to target a specific machine (omitting `box` routes to the default box; namespaced `<box>:<cell_id>` IDs route automatically).
+When `figure(spec)` prints `[Figure: <title>](mekugi:figure/<id>)`, include that link on its own line in your reply."""
 
 LIST_BOXES_DESCRIPTION = (
     "List all configured remote Linux/macOS devbox hosts and Docker sandboxes with their "
@@ -238,58 +230,22 @@ def create_mcp_server(
         }
     )
 
-    static_docs_path = docs_path or os.environ.get("CODE_MODE_DOCS_PATH", "").strip() or None
+    del docs_path
     sbx_enabled = bool(getattr(transport, "sbx_enabled", False))
-    exec_description, wait_description, docs_source_ref = resolve_mcp_tool_descriptions(
-        docs_path=static_docs_path,
+    canonical_specs = resolve_mcp_tool_specs(
         default_exec_yield_time_ms=DEFAULT_CELL_YIELD_TIME_MS,
         sbx_enabled=sbx_enabled,
     )
-    docs_state: dict[str, Any] = {
-        "exec": exec_description,
-        "wait": wait_description,
-        "ref": docs_source_ref,
-        "last_attempt_at": time.monotonic() if docs_source_ref is not None else 0.0,
-    }
-
-    class _LiveCodeModeDocsMiddleware(Middleware):
-        """Refreshes exec/wait descriptions from the default devbox via Rust keep-alive transport."""
-
-        async def on_list_tools(
-            self,
-            context: MiddlewareContext[Any],
-            call_next: CallNext[Any, Sequence[Tool]],
-        ) -> Sequence[Tool]:
-            now = time.monotonic()
-            elapsed = now - float(docs_state["last_attempt_at"])
-            retry_interval = DOCS_REFRESH_TTL_S if docs_state["ref"] is not None else DOCS_RETRY_BACKOFF_S
-            should_refresh = static_docs_path is None and (
-                docs_state["last_attempt_at"] == 0.0 or elapsed >= retry_interval
-            )
-            if should_refresh:
-                refreshed = await fetch_devbox_tool_descriptions(
-                    cluster_transport=transport,
-                    default_exec_yield_time_ms=DEFAULT_CELL_YIELD_TIME_MS,
-                    sbx_enabled=sbx_enabled,
-                )
-                docs_state["last_attempt_at"] = time.monotonic()
-                if refreshed is not None:
-                    docs_state["exec"], docs_state["wait"], docs_state["ref"] = refreshed
-            tools = await call_next(context)
-            updated: list[Tool] = []
-            for tool in tools:
-                if tool.name == "exec" and docs_state["exec"]:
-                    tool = tool.model_copy(update={"description": docs_state["exec"]})
-                elif tool.name == "wait" and docs_state["wait"]:
-                    tool = tool.model_copy(update={"description": docs_state["wait"]})
-                updated.append(tool)
-            return updated
+    exec_description: str = canonical_specs["exec_description"]
+    wait_description: str = canonical_specs["wait_description"]
+    wakeup_description: str = canonical_specs["schedule_wakeup_description"]
+    switch_description: str = canonical_specs["switch_project_description"]
 
     mcp = FastMCP(
         name="mekugi-devbox",
         instructions=SERVER_INSTRUCTIONS,
         auth=resolved_auth,  # type: ignore[arg-type]
-        middleware=[_LiveCodeModeDocsMiddleware(), GeminiSchemaSanitizerMiddleware()],
+        middleware=[GeminiSchemaSanitizerMiddleware()],
     )
 
     @mcp.custom_route("/health", methods=["GET"])
@@ -303,7 +259,7 @@ def create_mcp_server(
                 {
                     "status": cluster_health["status"],
                     "default_box": cluster_health["default_box"],
-                    "code_mode_docs_ref": docs_state["ref"],
+                    "code_mode_docs_ref": "compiled-codex-tools",
                     "healthy_boxes": healthy_boxes,
                     "total_boxes": len(boxes),
                 },
@@ -637,27 +593,22 @@ def create_mcp_server(
 
     @mcp.tool(
         name="schedule_wakeup",
-        description=(
-            "For a user-requested future check, schedule one wake-up instead of "
-            "sleeping or polling. Use after (e.g. \"5m\") or at (RFC 3339 with "
-            "offset). Resumes a connected Mekugi thread when idle; Gemini requires "
-            "this turn's ticket (standalone Gemini Web cannot resume). No new user input."
-        ),
+        description=wakeup_description,
         annotations=tool_annotations,
         output_schema=None,
     )
     async def schedule_wakeup_tool(
         after: Annotated[
             str | None,
-            Field(description="Delay: e.g. 30s, 5m, 24h, 2d."),
+            Field(description=_WAKEUP_PARAMS.get("after", "")),
         ] = None,
         at: Annotated[
             str | None,
-            Field(description="RFC 3339 timestamp with offset."),
+            Field(description=_WAKEUP_PARAMS.get("at", "")),
         ] = None,
         reason: Annotated[
             str | None,
-            Field(description="Optional reminder label, not a prompt (512 bytes max)."),
+            Field(description=_WAKEUP_PARAMS.get("reason", "")),
         ] = None,
         ticket: Annotated[
             str | None,
@@ -669,47 +620,12 @@ def create_mcp_server(
             auth_enabled=auth_enabled,
             allow_all_users=allow_all_users,
         )
-        if reason is not None and (
-            not isinstance(reason, str) or not reason.strip() or len(reason.encode("utf-8")) > 512
-        ):
-            raise ValueError("reason must be 1-512 bytes of nonblank text")
-        has_after = after is not None
-        has_at = at is not None
-        if has_after == has_at:
-            raise ValueError("provide exactly one of after or at")
-        now = datetime.now(UTC)
-        if has_after:
-            if not isinstance(after, str) or len(after) < 2:
-                raise ValueError("use a positive integer followed by s, m, h or d")
-            unit_map = {"s": 1, "m": 60, "h": 3600, "d": 86400}
-            unit = unit_map.get(after[-1])
-            num_part = after[:-1]
-            if unit is None or not num_part.isdigit():
-                raise ValueError("use a positive integer followed by s, m, h or d")
-            amount = int(num_part)
-            if amount <= 0:
-                raise ValueError("use a positive integer followed by s, m, h or d")
-            try:
-                due = now + timedelta(seconds=amount * unit)
-            except OverflowError as exc:
-                raise ValueError("use a positive integer followed by s, m, h or d") from exc
-        else:
-            assert at is not None
-            if not isinstance(at, str) or not at.strip():
-                raise ValueError("invalid RFC 3339 timestamp")
-            raw_at = at.strip()
-            if raw_at.endswith(("Z", "z")):
-                raw_at = raw_at[:-1] + "+00:00"
-            try:
-                parsed = datetime.fromisoformat(raw_at)
-            except ValueError as exc:
-                raise ValueError("invalid RFC 3339 timestamp") from exc
-            if parsed.tzinfo is None:
-                raise ValueError("RFC 3339 timestamp must include a timezone offset")
-            due = parsed.astimezone(UTC)
-        if due <= now:
-            raise ValueError("wake-up must be in the future")
-        iso = due.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        iso, validated_reason = validate_schedule_wakeup_args(
+            after=after,
+            at=at,
+            reason=reason,
+        )
+        reason = validated_reason
         if ticket is not None:
             if not _TURN_TICKET.fullmatch(ticket):
                 raise ValueError("invalid Mekugi wake-up ticket")
@@ -721,18 +637,14 @@ def create_mcp_server(
 
     @mcp.tool(
         name="switch_project",
-        description=(
-            "Move this thread to another project from the next step, including resume. "
-            "Call alone before any recorded workspace edit, after shells and cells finish. "
-            "For one command use workdir."
-        ),
+        description=switch_description,
         annotations=tool_annotations,
         output_schema=None,
     )
     async def switch_project_tool(
         cwd: Annotated[
             str,
-            Field(description="Absolute directory."),
+            Field(description=_SWITCH_PARAMS.get("cwd", "")),
         ],
         box: Annotated[
             str | None,

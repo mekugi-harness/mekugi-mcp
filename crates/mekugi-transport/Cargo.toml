@@ -16,6 +16,8 @@ extension-module = ["python", "pyo3/extension-module"]
 [dependencies]
 codex-code-mode = { workspace = true, features = ["host-process"] }
 codex-protocol.workspace = true
+codex-tools.workspace = true
+chrono = "0.4"
 tokio-util = "0.7"
 async-trait = "0.1"
 base64 = "0.22"

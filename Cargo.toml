@@ -13,6 +13,7 @@ codegen-units = 1
 strip = "symbols"
 
 [workspace.dependencies]
-codex-code-mode = { git = "https://github.com/mekugi-harness/mekugi.git", rev = "8de51df4ab492618a4d4afedb7b525e1f29bf1da" }
-codex-protocol = { git = "https://github.com/mekugi-harness/mekugi.git", rev = "8de51df4ab492618a4d4afedb7b525e1f29bf1da" }
-codex-utils-pty = { git = "https://github.com/mekugi-harness/mekugi.git", rev = "8de51df4ab492618a4d4afedb7b525e1f29bf1da" }
+codex-code-mode = { git = "https://github.com/mekugi-harness/mekugi.git", rev = "a734dc2b8459fa1e7518e310556b7300a6967730" }
+codex-protocol = { git = "https://github.com/mekugi-harness/mekugi.git", rev = "a734dc2b8459fa1e7518e310556b7300a6967730" }
+codex-tools = { git = "https://github.com/mekugi-harness/mekugi.git", rev = "a734dc2b8459fa1e7518e310556b7300a6967730" }
+codex-utils-pty = { git = "https://github.com/mekugi-harness/mekugi.git", rev = "a734dc2b8459fa1e7518e310556b7300a6967730" }
