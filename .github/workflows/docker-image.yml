@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       mekugi_version:
-        description: 'Mekugi release tag (e.g. v0.7.0), branch (e.g. main), or commit SHA'
+        description: 'Mekugi host: pinned (Cargo.toml), release tag, branch or commit SHA'
         required: false
-        default: 'main'
+        default: 'pinned'
         type: string
 
 concurrency:
@@ -85,10 +85,14 @@ jobs:
         id: mekugi_ref
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          MEKUGI_VERSION: ${{ inputs.mekugi_version || 'main' }}
+          MEKUGI_VERSION: ${{ inputs.mekugi_version || 'pinned' }}
         run: |
           set -euo pipefail
           ref="${MEKUGI_VERSION}"
+          if [[ "$ref" == pinned ]]; then
+            echo "version=pinned" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # Resolve moving refs (e.g. main) to their current commit SHA so Docker
           # buildx cache invalidates when upstream advances while staying cached
           # for pinned tags/SHAs.

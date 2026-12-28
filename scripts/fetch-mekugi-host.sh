@@ -12,7 +12,7 @@ set -euo pipefail
 #          from source via Cargo.
 
 MEKUGI_REPO="${MEKUGI_REPO:-mekugi-harness/mekugi}"
-MEKUGI_VERSION="${MEKUGI_VERSION:-main}"
+MEKUGI_VERSION="${MEKUGI_VERSION:-pinned}"
 ARCH="${TARGETARCH:-}"
 BIN_OUT=""
 REV_OUT=""
@@ -24,7 +24,7 @@ Usage: fetch-mekugi-host.sh --bin-out <path> --rev-out <path> [options]
 
 Options:
   --repo <owner/repo>     GitHub repo (default: mekugi-harness/mekugi)
-  --version <ref>         Release tag (v0.7.0), branch (main), or commit SHA
+  --version <ref>         pinned (Cargo.toml), release tag, branch, or commit SHA
   --arch <amd64|arm64>    Target Linux architecture (auto-detected if omitted)
   --bin-out <path>        Destination path for codex-code-mode-host binary
   --rev-out <path>        Destination path for SOURCE_REVISION file
@@ -44,6 +44,16 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+# Keep host execution and the MCP extension on the same answer compiler.
+if [[ "$MEKUGI_VERSION" == pinned ]]; then
+  manifest="$(dirname "${BASH_SOURCE[0]}")/../Cargo.toml"
+  MEKUGI_VERSION=$(sed -nE 's/^codex-code-mode *=.*rev *= *"([a-f0-9]{40})".*/\1/p' "$manifest")
+  if [[ ! "$MEKUGI_VERSION" =~ ^[a-f0-9]{40}$ ]]; then
+    echo "Missing codex-code-mode revision in $manifest" >&2
+    exit 1
+  fi
+fi
 
 if [[ -z "$BIN_OUT" || -z "$REV_OUT" ]]; then
   echo "Error: --bin-out and --rev-out are required." >&2
@@ -68,6 +78,10 @@ mkdir -p "$(dirname "$BIN_OUT")" "$(dirname "$REV_OUT")"
 install_result() {
   local bin_src="$1"
   local rev_val="$2"
+  if [[ "$MEKUGI_VERSION" =~ ^[a-f0-9]{40}$ && "$rev_val" != "$MEKUGI_VERSION" ]]; then
+    echo "Expected host $MEKUGI_VERSION, got $rev_val" >&2
+    exit 1
+  fi
   install -m 0755 "$bin_src" "$BIN_OUT"
   printf '%s\n' "$rev_val" > "$REV_OUT"
   chmod 0644 "$REV_OUT"
