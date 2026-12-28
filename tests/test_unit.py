@@ -129,7 +129,15 @@ async def test_mcp_list_tools_gemini_safe_and_no_gate() -> None:
         tools = await client.list_tools()
 
     names = {t.name for t in tools}
-    assert names == {"exec", "wait", "list_boxes", "request_user_input_async", "send_message_to_user_async"}
+    assert names == {
+        "exec",
+        "wait",
+        "list_boxes",
+        "request_user_input_async",
+        "send_message_to_user_async",
+        "schedule_wakeup",
+        "switch_project",
+    }
     by_name = {t.name: t for t in tools}
     assert "box" in by_name["exec"].input_schema["properties"]
     assert by_name["exec"].input_schema["properties"]["box"]["type"] == "string"
@@ -395,6 +403,8 @@ def test_exec_tool_docs_match_mekugi_code_mode_contract() -> None:
             "mrun",
             "request_user_input_async",
             "send_message_to_user_async",
+            "schedule_wakeup",
+            "switch_project",
             "mekugi:figure/",
         ):
             assert token in desc
@@ -453,6 +463,49 @@ async def test_async_user_tools_validate_and_return_ids() -> None:
 
         with pytest.raises(Exception):
             await client.call_tool("send_message_to_user_async", {"message": "   "})
+
+
+@pytest.mark.asyncio
+async def test_schedule_wakeup_and_switch_project_tools() -> None:
+    from datetime import UTC, datetime, timedelta
+    from fastmcp.exceptions import ToolError
+
+    mcp = create_mcp_server(devbox_url="grpc://127.0.0.1:50052", use_env_auth=False)
+    async with Client(mcp) as client:
+        res1 = await client.call_tool(
+            "schedule_wakeup",
+            {"after": "5m", "reason": "Check CI status"},
+        )
+        p1 = json.loads(res1.content[0].text)
+        assert p1["id"] == "w1"
+        due1 = datetime.fromisoformat(p1["at"].replace("Z", "+00:00"))
+        assert due1 > datetime.now(UTC) + timedelta(minutes=4)
+
+        future = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+        res2 = await client.call_tool("schedule_wakeup", {"at": future})
+        p2 = json.loads(res2.content[0].text)
+        assert p2["id"] == "w2"
+
+        for bad in (
+            {},
+            {"after": "5m", "at": future},
+            {"after": "0s"},
+            {"after": "-5m"},
+            {"after": "5w"},
+            {"at": "2020-01-01T00:00:00Z"},
+            {"at": "2099-01-01T00:00:00"},
+            {"after": "5m", "reason": "   "},
+            {"after": "5m", "reason": "x" * 513},
+        ):
+            with pytest.raises(ToolError):
+                await client.call_tool("schedule_wakeup", bad)
+
+        sw = await client.call_tool("switch_project", {"cwd": "/home/yusing/projects/mekugi"})
+        assert sw.content[0].text == "Project: /home/yusing/projects/mekugi"
+
+        for bad_cwd in ("", "relative/path", "   "):
+            with pytest.raises(ToolError):
+                await client.call_tool("switch_project", {"cwd": bad_cwd})
 
 
 @pytest.mark.asyncio

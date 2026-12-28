@@ -13,9 +13,10 @@ import json
 import logging
 import os
 import re
-import uuid
 import time
+import uuid
 from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -93,7 +94,8 @@ Use `exec` to run JavaScript that uses global `fs`/`utils`, `figure(spec)`, and 
 Pass optional `box` to `exec` to target a specific machine (omitting `box` routes to the server's default box).
 Always pass values you want returned to `text(...)`. When `figure(spec)` prints `[Figure: <title>](mekugi:figure/<id>)`, include that link on its own line in your reply.
 If a script yields with a `cell_id`, poll or terminate it with `wait` (`cell_id` must be a string; namespaced `<box>:<cell_id>` IDs route automatically).
-Use `request_user_input_async` for non-blocking structured questions and `send_message_to_user_async` for concise mid-turn updates or blockers (never questions or final answers)."""
+Use `request_user_input_async` for non-blocking structured questions and `send_message_to_user_async` for concise mid-turn updates or blockers (never questions or final answers).
+Use `schedule_wakeup` to wake this thread once when idle (after a delay or at an RFC 3339 timestamp), and `switch_project` to move this thread to another absolute project directory."""
 
 LIST_BOXES_DESCRIPTION = (
     "List all configured remote Linux/macOS devbox hosts and Docker sandboxes with their "
@@ -548,6 +550,7 @@ def create_mcp_server(
         return json.dumps(payload, indent=2)
 
     question_counter = itertools.count(1)
+    wakeup_counter = itertools.count(1)
 
     @mcp.tool(
         name="request_user_input_async",
@@ -652,6 +655,112 @@ def create_mcp_server(
         if not isinstance(message, str) or not message.strip():
             raise ValueError("send_message_to_user_async requires a non-empty message")
         return json.dumps({"accepted": True})
+
+    @mcp.tool(
+        name="schedule_wakeup",
+        description=(
+            "Wake this thread once when idle, even after restart. "
+            "Use after or at for a user-requested follow-up. No new user input."
+        ),
+        annotations=tool_annotations,
+        output_schema=None,
+    )
+    async def schedule_wakeup_tool(
+        after: Annotated[
+            str | None,
+            Field(description="Delay: e.g. 30s, 5m, 24h, 2d."),
+        ] = None,
+        at: Annotated[
+            str | None,
+            Field(description="RFC 3339 timestamp with offset."),
+        ] = None,
+        reason: Annotated[
+            str | None,
+            Field(description="Optional reminder label, not a prompt (512 bytes max)."),
+        ] = None,
+    ) -> str:
+        enforce_allowed_email(
+            resolved_emails,
+            auth_enabled=auth_enabled,
+            allow_all_users=allow_all_users,
+        )
+        if reason is not None and (
+            not isinstance(reason, str) or not reason.strip() or len(reason.encode("utf-8")) > 512
+        ):
+            raise ValueError("reason must be 1-512 bytes of nonblank text")
+        has_after = after is not None
+        has_at = at is not None
+        if has_after == has_at:
+            raise ValueError("provide exactly one of after or at")
+        now = datetime.now(UTC)
+        if has_after:
+            if not isinstance(after, str) or len(after) < 2:
+                raise ValueError("use a positive integer followed by s, m, h or d")
+            unit_map = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+            unit = unit_map.get(after[-1])
+            num_part = after[:-1]
+            if unit is None or not num_part.isdigit():
+                raise ValueError("use a positive integer followed by s, m, h or d")
+            amount = int(num_part)
+            if amount <= 0:
+                raise ValueError("use a positive integer followed by s, m, h or d")
+            try:
+                due = now + timedelta(seconds=amount * unit)
+            except OverflowError as exc:
+                raise ValueError("use a positive integer followed by s, m, h or d") from exc
+        else:
+            assert at is not None
+            if not isinstance(at, str) or not at.strip():
+                raise ValueError("invalid RFC 3339 timestamp")
+            raw_at = at.strip()
+            if raw_at.endswith(("Z", "z")):
+                raw_at = raw_at[:-1] + "+00:00"
+            try:
+                parsed = datetime.fromisoformat(raw_at)
+            except ValueError as exc:
+                raise ValueError("invalid RFC 3339 timestamp") from exc
+            if parsed.tzinfo is None:
+                raise ValueError("RFC 3339 timestamp must include a timezone offset")
+            due = parsed.astimezone(UTC)
+        if due <= now:
+            raise ValueError("wake-up must be in the future")
+        wid = f"w{next(wakeup_counter)}"
+        iso = due.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        return json.dumps({"id": wid, "at": iso})
+
+    @mcp.tool(
+        name="switch_project",
+        description=(
+            "Move this thread to another project from the next step, including resume. "
+            "Call alone before any recorded workspace edit, after shells and cells finish. "
+            "For one command use workdir."
+        ),
+        annotations=tool_annotations,
+        output_schema=None,
+    )
+    async def switch_project_tool(
+        cwd: Annotated[
+            str,
+            Field(description="Absolute directory."),
+        ],
+    ) -> str:
+        enforce_allowed_email(
+            resolved_emails,
+            auth_enabled=auth_enabled,
+            allow_all_users=allow_all_users,
+        )
+        if not isinstance(cwd, str):
+            raise ValueError("Expected an absolute project directory.")
+        cleaned = cwd.strip()
+        is_abs = cleaned.startswith("/") or (
+            len(cleaned) >= 3
+            and cleaned[0].isalpha()
+            and cleaned[1] == ":"
+            and cleaned[2] in ("/", "\\")
+        )
+        if not is_abs:
+            raise ValueError("Expected an absolute project directory.")
+        return f"Project: {cleaned}"
 
     return mcp
 
