@@ -284,6 +284,7 @@ def test_exec_tool_docs_match_mekugi_code_mode_contract() -> None:
         "mrun",
         "request_user_input_async",
         "send_message_to_user_async",
+        "ui.help()",
         "mekugi:figure/",
     ):
         assert token in desc

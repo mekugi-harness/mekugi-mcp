@@ -497,16 +497,19 @@ async fn test_sbx_lifecycle_monitor_and_exec_stream_delegation() {
 
     // Exercise a real V8 session against the fake sandbox API when a host is provisioned.
     if std::env::var_os("CODE_MODE_HOST_BIN").is_some() {
+        // Hold the mock list response until the live cell yields.
+        let gate = mock_state.sandboxes.lock().await;
         let cell = cluster
             .exec(
                 Some("dev-sbx"),
-                r#"await yield_control(); text(await sbx.list()); await tools.send_message_to_user_async({message:"Sandbox ready"});"#.into(),
-                5000,
+                r#"text(await sbx.list()); await tools.send_message_to_user_async({message:"Sandbox ready"});"#.into(),
+                50,
                 2000,
                 None,
             )
             .await
             .unwrap();
+        drop(gate);
         assert_eq!(cell.status, "yielded");
         let result = cluster.wait(&cell.cell_id, None, 5000, 2000, false).await.unwrap();
         assert!(result.text.contains("dev-sbx"), "{}", result.text);

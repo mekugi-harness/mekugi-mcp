@@ -165,6 +165,18 @@ same argument object. The default devbox stores these messages for Mekugi,
 even when another box runs the cell. Set the default to the box running
 Mekugi so the reply reaches the right conversation.
 
+In `exec`, call `text(ui.help())` for components. The `ui` tag returns
+a saved link to put on its own line in the reply:
+
+```js
+const jobs = [{ name: "Build", minutes: 7 }];
+ui`const rows=${jobs}; <Table data={rows}/>`;
+```
+
+Messages accept `mekugi-ui` fences. Pass JSX strings in a question’s
+`body_ui` for an interactive view above the choices, or in an option’s
+`preview_ui` for a static preview instead of text `preview`.
+
 For clients already in code mode (calling MCP tools from JavaScript), keep the
 outer client code separate from the inner Devbox script:
 
@@ -179,6 +191,9 @@ dynamic arguments into the inner JavaScript source. Native MCP clients, such as
 Gemini Web, can call `exec` directly with the inner `code` string.
 
 ## Tracking `mekugi` `main` (or Commit Refs)
+
+`MEKUGI_VERSION=pinned` (default) uses the `codex-code-mode` revision
+from `Cargo.toml` so the host matches the transport.
 
 `MEKUGI_VERSION` (Docker build arg / `.env`, `./systemd/install.sh --mekugi-version`, and GitHub Actions `workflow_dispatch`) accepts release tags (e.g. `v0.7.0`), branches (e.g. `main`), or commit SHAs. For non-release refs, `scripts/fetch-mekugi-host.sh` downloads the latest successful `release.yml` CI artifact when a GitHub token is available, and falls back to building `codex-code-mode-host` from source.
 

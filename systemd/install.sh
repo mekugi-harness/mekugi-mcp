@@ -13,7 +13,7 @@ REBUILD=false
 RUN_AS_USER=""
 BIN_PATH=""
 MEKUGI_REPO="mekugi-harness/mekugi"
-MEKUGI_VERSION="main"
+MEKUGI_VERSION="pinned"
 GRPC_ADDR="127.0.0.1:50052"
 HTTP_PORT="8080"
 WORKDIR=""
@@ -31,7 +31,7 @@ Options:
   --run-as <user>            System mode only: run the service as <user> via drop-in
   --bin <path>               Path to a prebuilt mekugi-devbox binary (skips cargo build)
   --rebuild                  Force rebuilding mekugi-devbox even if target/release exists
-  --mekugi-version <ref>     Mekugi release tag, branch (e.g. main), or commit SHA for codex-code-mode-host (default: main)
+  --mekugi-version <ref>     Mekugi release tag, branch (e.g. main), or commit SHA for codex-code-mode-host (default: pinned)
   --skip-host-download       Do not download codex-code-mode-host or extract docs
   --grpc-addr <host:port>    Initial DEVBOX_GRPC_ADDR in new env file (default: 127.0.0.1:50052)
   --http-port <port|"">      Initial DEVBOX_PORT in new env file (default: 8080; empty disables HTTP)

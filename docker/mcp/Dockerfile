@@ -21,18 +21,19 @@ FROM wheel-builder AS mekugi-host
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 ARG TARGETARCH
-ARG MEKUGI_VERSION=main
+ARG MEKUGI_VERSION=pinned
 ARG MEKUGI_REPO=mekugi-harness/mekugi
 ARG MEKUGI_CACHE_BUST=""
 
-COPY scripts/fetch-mekugi-host.sh /usr/local/bin/fetch-mekugi-host.sh
+COPY Cargo.toml /build/Cargo.toml
+COPY scripts/fetch-mekugi-host.sh /build/scripts/fetch-mekugi-host.sh
 RUN --mount=type=secret,id=GITHUB_TOKEN \
     --mount=type=cache,id=cargo-registry,target=/root/.cargo/registry \
     --mount=type=cache,id=cargo-git,target=/root/.cargo/git \
     --mount=type=cache,id=mekugi-host-mcp-target-${TARGETARCH},target=/tmp/mekugi-target \
     : "${MEKUGI_CACHE_BUST}" && \
     MEKUGI_CARGO_TARGET_DIR=/tmp/mekugi-target \
-    /usr/local/bin/fetch-mekugi-host.sh \
+    /build/scripts/fetch-mekugi-host.sh \
       --repo "${MEKUGI_REPO}" \
       --version "${MEKUGI_VERSION}" \
       --arch "${TARGETARCH}" \
