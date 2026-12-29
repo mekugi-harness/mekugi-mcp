@@ -124,7 +124,9 @@ async fn test_rust_devbox_multi_box_cluster_e2e() {
         .exec(None, "text('nope');".into(), 5000, 1000, None)
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("Unauthenticated") || err.to_string().contains("Unauthorized"));
+    assert!(
+        err.to_string().contains("Unauthenticated") || err.to_string().contains("Unauthorized")
+    );
 
     // 2. Multi-box cluster (alpha default, beta worker, offline unreachable)
     let cfg = ClusterConfig {
@@ -341,9 +343,21 @@ text([raw, piped, envOut, "ERR:" + bothErr].join("\n---\n"));
         "argv_out={}",
         argv_out.text
     );
-    assert!(argv_out.text.contains("hello-from-stdin"), "argv_out={}", argv_out.text);
-    assert!(argv_out.text.contains("value-42"), "argv_out={}", argv_out.text);
-    assert!(argv_out.text.contains("not both"), "argv_out={}", argv_out.text);
+    assert!(
+        argv_out.text.contains("hello-from-stdin"),
+        "argv_out={}",
+        argv_out.text
+    );
+    assert!(
+        argv_out.text.contains("value-42"),
+        "argv_out={}",
+        argv_out.text
+    );
+    assert!(
+        argv_out.text.contains("not both"),
+        "argv_out={}",
+        argv_out.text
+    );
 
     // 5. Explicit box="beta" yield + stateless wait without passing box
     // exec_command pauses the cell deadline, but wait_command does not.
@@ -398,7 +412,10 @@ text("beta-ok:" + await tools.exec_command({ cmd: "pwd" }));"#,
             vec!["sbx_call".into()],
             |name, input| async move {
                 assert_eq!(name, "sbx_call");
-                assert_eq!(serde_json::from_slice::<serde_json::Value>(&input).unwrap()["op"], "list");
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&input).unwrap()["op"],
+                    "list"
+                );
                 Ok(br#"["delegated"]"#.to_vec())
             },
         )
@@ -406,7 +423,10 @@ text("beta-ok:" + await tools.exec_command({ cmd: "pwd" }));"#,
         .unwrap();
     assert_eq!(streamed.status, "yielded");
     std::fs::remove_file(dir_a.join("hold")).unwrap();
-    let done = default.wait(streamed.cell_id, 5000, 1000, false).await.unwrap();
+    let done = default
+        .wait(streamed.cell_id, 5000, 1000, false)
+        .await
+        .unwrap();
     assert!(done.text.contains("delegated"), "{}", done.text);
 
     // 6. Concurrent slow + fast command on SAME single HTTP/2 channel (alpha) do not block

@@ -57,18 +57,20 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 /// Pure-Rust SHA-256 returning lowercase hex (matches hashlib.sha256 in mekugi-mcp).
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
     ];
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
 
     let bit_len = (data.len() as u64).wrapping_mul(8);
@@ -173,7 +175,11 @@ pub fn store_local_figures_and_record(
         }
         let title = serde_json::from_str::<Value>(raw)
             .ok()
-            .and_then(|v| v.get("title").and_then(|t| t.as_str()).map(|s| s.trim().to_owned()))
+            .and_then(|v| {
+                v.get("title")
+                    .and_then(|t| t.as_str())
+                    .map(|s| s.trim().to_owned())
+            })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Figure".to_owned());
         lines.push(format!(
@@ -334,15 +340,15 @@ pub fn record_exec_history(
         let trimmed = lines[keep_from..].join("\n") + "\n";
         let _ = std::fs::write(&path, trimmed);
     }
-    let items = recorder.build_items(
-        cell_workdir,
-        (!error_text.is_empty()).then_some(error_text),
-    );
+    let items = recorder.build_items(cell_workdir, (!error_text.is_empty()).then_some(error_text));
     let mut obj = serde_json::Map::new();
     obj.insert("startedMs".into(), json!(started_ms));
     obj.insert("finishedMs".into(), json!(finished_ms));
     obj.insert("code".into(), json!(truncate_utf8(code, 32_768)));
-    obj.insert("output".into(), json!(truncate_utf8(&combined_output, 16_384)));
+    obj.insert(
+        "output".into(),
+        json!(truncate_utf8(&combined_output, 16_384)),
+    );
     obj.insert("errorText".into(), json!(truncate_utf8(error_text, 4_096)));
     if !items.is_empty() {
         obj.insert("items".into(), json!(items));
@@ -370,7 +376,11 @@ pub fn extract_command_summary(code: &str) -> String {
     };
     if let Some(pos) = stripped.find("cmd:") {
         let rest = stripped[pos + 4..].trim_start();
-        if let Some(quote) = rest.chars().next().filter(|&c| c == '"' || c == '\'' || c == '\x60') {
+        if let Some(quote) = rest
+            .chars()
+            .next()
+            .filter(|&c| c == '"' || c == '\'' || c == '\x60')
+        {
             let inner = &rest[1..];
             let mut out = String::new();
             let mut esc = false;
@@ -442,7 +452,10 @@ pub fn spawn_local_control_socket(
     let listener = match UnixListener::bind(&sock_path) {
         Ok(l) => l,
         Err(e) => {
-            warn!("Failed to bind local devbox control socket {}: {e}", sock_path.display());
+            warn!(
+                "Failed to bind local devbox control socket {}: {e}",
+                sock_path.display()
+            );
             return None;
         }
     };
@@ -538,7 +551,12 @@ mod tests {
 
         let rec = ReceiptRecorder::new();
         let script = "mcat ~/.agents/memories/mekugi.md 1:120 2>/dev/null || true\necho \"---ROLLOUT MATCH---\"\npython3 - << 'EOF'\nprint(\"ok\")\nEOF";
-        rec.record_run(script.to_string(), Some(dir.to_string_lossy().into_owned()), Some(0), Some("ok"));
+        rec.record_run(
+            script.to_string(),
+            Some(dir.to_string_lossy().into_owned()),
+            Some(0),
+            Some("ok"),
+        );
 
         let fs_args = json!({
             "op": "writeFile",
@@ -575,7 +593,9 @@ mod tests {
             .and_then(Value::as_array)
             .expect("expected display.segments");
         assert!(
-            segments.iter().any(|s| s.as_str().is_some_and(|t| t.contains("python3"))),
+            segments
+                .iter()
+                .any(|s| s.as_str().is_some_and(|t| t.contains("python3"))),
             "expected python3 heredoc step to be preserved, got: {display:?}"
         );
 
@@ -589,7 +609,10 @@ mod tests {
             .expect("expected changes array");
         assert_eq!(changes.len(), 1);
         let diff = changes[0].get("diff").and_then(Value::as_str).unwrap_or("");
-        assert!(diff.contains("-    let x = 1;") && diff.contains("+    let x = 2;"), "unexpected diff: {diff}");
+        assert!(
+            diff.contains("-    let x = 1;") && diff.contains("+    let x = 2;"),
+            "unexpected diff: {diff}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -58,7 +58,10 @@ async fn mock_list(
     headers: HeaderMap,
 ) -> (StatusCode, Json<Value>) {
     if !check_bearer(&headers) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "unauth" })));
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "message": "unauth" })),
+        );
     }
     let map = st.sandboxes.lock().await;
     let mut items: Vec<Value> = map.values().cloned().collect();
@@ -76,12 +79,18 @@ async fn mock_get(
     Path(id): Path<String>,
 ) -> (StatusCode, Json<Value>) {
     if !check_bearer(&headers) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "unauth" })));
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "message": "unauth" })),
+        );
     }
     let map = st.sandboxes.lock().await;
     match map.get(&id) {
         Some(v) => (StatusCode::OK, Json(v.clone())),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "message": "not found" }))),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "message": "not found" })),
+        ),
     }
 }
 
@@ -91,7 +100,10 @@ async fn mock_create(
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     if !check_bearer(&headers) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "unauth" })));
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "message": "unauth" })),
+        );
     }
     let n = st.next_id.fetch_add(1, Ordering::SeqCst) + 1;
     let uid = format!("uid-{n:04}");
@@ -143,11 +155,17 @@ async fn mock_stop(
     Path(id): Path<String>,
 ) -> (StatusCode, Json<Value>) {
     if !check_bearer(&headers) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "unauth" })));
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "message": "unauth" })),
+        );
     }
     let mut map = st.sandboxes.lock().await;
     let Some(rec) = map.get_mut(&id) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "message": "not found" })));
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "message": "not found" })),
+        );
     };
     let expected = rec
         .pointer("/core/etag")
@@ -175,11 +193,17 @@ async fn mock_start(
     Path(id): Path<String>,
 ) -> (StatusCode, Json<Value>) {
     if !check_bearer(&headers) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "unauth" })));
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "message": "unauth" })),
+        );
     }
     let mut map = st.sandboxes.lock().await;
     let Some(rec) = map.get_mut(&id) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "message": "not found" })));
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "message": "not found" })),
+        );
     };
     let expected = rec
         .pointer("/core/etag")
@@ -214,7 +238,10 @@ async fn mock_delete(
     let Some(rec) = map.get(&id) else {
         return StatusCode::NOT_FOUND;
     };
-    let expected = rec.pointer("/core/etag").and_then(Value::as_str).unwrap_or("");
+    let expected = rec
+        .pointer("/core/etag")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let provided = headers
         .get("if-match")
         .and_then(|v| v.to_str().ok())
@@ -233,12 +260,21 @@ async fn mock_expose_port(
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     if !check_bearer(&headers) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "unauth" })));
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "message": "unauth" })),
+        );
     }
-    let port_num = body.pointer("/port/number").and_then(Value::as_u64).unwrap_or(0);
+    let port_num = body
+        .pointer("/port/number")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let mut map = st.sandboxes.lock().await;
     let Some(rec) = map.get_mut(&id) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "message": "not found" })));
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "message": "not found" })),
+        );
     };
     let port_obj = json!({
         "name": format!("sandboxes/{id}/ports/{port_num}"),
@@ -511,7 +547,10 @@ async fn test_sbx_lifecycle_monitor_and_exec_stream_delegation() {
             .unwrap();
         drop(gate);
         assert_eq!(cell.status, "yielded");
-        let result = cluster.wait(&cell.cell_id, None, 5000, 2000, false).await.unwrap();
+        let result = cluster
+            .wait(&cell.cell_id, None, 5000, 2000, false)
+            .await
+            .unwrap();
         assert!(result.text.contains("dev-sbx"), "{}", result.text);
         assert_eq!(result.messages.len(), 1);
         assert!(result.messages[0].contains("Sandbox ready"));
@@ -560,15 +599,23 @@ async fn test_sbx_lifecycle_monitor_and_exec_stream_delegation() {
     assert_eq!(after_coll.len(), 3);
     assert_eq!(after_coll[0].name, "alpha");
     assert_eq!(after_coll[0].transport, "grpc");
-    assert!(after_coll.iter().any(|b| b.name == "sbx-alpha" && b.transport == "docker-sandbox"));
+    assert!(
+        after_coll
+            .iter()
+            .any(|b| b.name == "sbx-alpha" && b.transport == "docker-sandbox")
+    );
 
     // Delete both sandboxes -> list_boxes returns only 'alpha'.
-    sbx.handle_sbx_call(&serde_json::to_vec(&json!({ "op": "delete", "name": "dev-sbx" })).unwrap())
-        .await
-        .unwrap();
-    sbx.handle_sbx_call(&serde_json::to_vec(&json!({ "op": "delete", "name": "sbx-alpha" })).unwrap())
-        .await
-        .unwrap();
+    sbx.handle_sbx_call(
+        &serde_json::to_vec(&json!({ "op": "delete", "name": "dev-sbx" })).unwrap(),
+    )
+    .await
+    .unwrap();
+    sbx.handle_sbx_call(
+        &serde_json::to_vec(&json!({ "op": "delete", "name": "sbx-alpha" })).unwrap(),
+    )
+    .await
+    .unwrap();
 
     let after_delete = cluster.list_boxes(2000).await;
     assert_eq!(after_delete.len(), 1);

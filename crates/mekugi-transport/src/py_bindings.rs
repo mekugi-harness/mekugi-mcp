@@ -112,8 +112,8 @@ impl PyClusterTransport {
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let sbx_cfg = SbxConfig::from_env().map_err(|e| PyValueError::new_err(e.to_string()))?;
         let _guard = shared_runtime().enter();
-        let manager =
-            ClusterManager::new_with_sbx(cfg, fallback_token, sbx_cfg).map_err(map_transport_err)?;
+        let manager = ClusterManager::new_with_sbx(cfg, fallback_token, sbx_cfg)
+            .map_err(map_transport_err)?;
         Ok(Self {
             manager: Arc::new(manager),
         })
@@ -132,8 +132,8 @@ impl PyClusterTransport {
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let sbx_cfg = SbxConfig::from_env().map_err(|e| PyValueError::new_err(e.to_string()))?;
         let _guard = shared_runtime().enter();
-        let manager =
-            ClusterManager::new_with_sbx(cfg, fallback_token, sbx_cfg).map_err(map_transport_err)?;
+        let manager = ClusterManager::new_with_sbx(cfg, fallback_token, sbx_cfg)
+            .map_err(map_transport_err)?;
         Ok(Self {
             manager: Arc::new(manager),
         })
@@ -147,9 +147,10 @@ impl PyClusterTransport {
         box_name: Option<&str>,
         token: Option<&str>,
     ) -> PyResult<Self> {
-        let cfg = ClusterConfig::single_box(box_name, target.to_owned(), token.map(ToOwned::to_owned))
-            .validate(box_name)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let cfg =
+            ClusterConfig::single_box(box_name, target.to_owned(), token.map(ToOwned::to_owned))
+                .validate(box_name)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let sbx_cfg = SbxConfig::from_env().map_err(|e| PyValueError::new_err(e.to_string()))?;
         let _guard = shared_runtime().enter();
         let manager =
@@ -222,7 +223,13 @@ impl PyClusterTransport {
         let mgr = self.manager.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let outcome = mgr
-                .exec(box_name.as_deref(), code, yield_time_ms, max_output_tokens, workdir)
+                .exec(
+                    box_name.as_deref(),
+                    code,
+                    yield_time_ms,
+                    max_output_tokens,
+                    workdir,
+                )
                 .await
                 .map_err(map_transport_err)?;
             Python::with_gil(|py| outcome_to_py(py, outcome))
@@ -306,7 +313,6 @@ impl PyClusterTransport {
             })
         })
     }
-
 }
 
 #[pyfunction]
@@ -332,20 +338,24 @@ fn canonical_mcp_tool_specs<'py>(
     default_exec_yield_time_ms: u64,
     sbx_enabled: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let specs = crate::mekugi_contract::render_mcp_tool_specs(
-        default_exec_yield_time_ms,
-        sbx_enabled,
-    );
+    let specs =
+        crate::mekugi_contract::render_mcp_tool_specs(default_exec_yield_time_ms, sbx_enabled);
     let out = PyDict::new(py);
     out.set_item("exec_description", specs.exec_description)?;
     out.set_item("wait_description", specs.wait_description)?;
-    out.set_item("schedule_wakeup_description", specs.schedule_wakeup_description)?;
+    out.set_item(
+        "schedule_wakeup_description",
+        specs.schedule_wakeup_description,
+    )?;
     let wakeup_params = PyDict::new(py);
     for (k, v) in specs.schedule_wakeup_params {
         wakeup_params.set_item(k, v)?;
     }
     out.set_item("schedule_wakeup_params", wakeup_params)?;
-    out.set_item("switch_project_description", specs.switch_project_description)?;
+    out.set_item(
+        "switch_project_description",
+        specs.switch_project_description,
+    )?;
     let switch_params = PyDict::new(py);
     for (k, v) in specs.switch_project_params {
         switch_params.set_item(k, v)?;

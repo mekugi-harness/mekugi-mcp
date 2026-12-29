@@ -89,9 +89,11 @@ pub fn truncate_output(text: &str, max_tokens: usize) -> String {
         .chars()
         .skip(total_chars.saturating_sub(tail))
         .collect();
-    format!("{head_str}
+    format!(
+        "{head_str}
 ...[{omitted} chars truncated]...
-{tail_str}")
+{tail_str}"
+    )
 }
 
 const SHELL_HELPER_NAMES: &[&str] = &["mcat", "mfinspect", "msymbol", "mrun"];
@@ -261,7 +263,8 @@ impl ProcessManager {
             env.remove(*key);
         }
         env.insert("SESSION_TMP".into(), session_tmp.display().to_string());
-        env.entry("TERM".into()).or_insert_with(|| "xterm-256color".into());
+        env.entry("TERM".into())
+            .or_insert_with(|| "xterm-256color".into());
         if let Some(bin_dir) = helper_bin_dir {
             let bin_str = bin_dir.display().to_string();
             let current = env.get("PATH").cloned().unwrap_or_default();
@@ -285,7 +288,9 @@ impl ProcessManager {
 
     #[cfg(test)]
     pub async fn exec_command(&self, options: ExecCommandOptions) -> Result<String, String> {
-        self.exec_command_detailed(options).await.map(|r| r.formatted)
+        self.exec_command_detailed(options)
+            .await
+            .map(|r| r.formatted)
     }
 
     pub async fn exec_command_detailed(
@@ -420,7 +425,10 @@ impl ProcessManager {
             *managed.timeout_task.lock().await = Some(handle);
         }
 
-        self.sessions.lock().await.insert(session_id, managed.clone());
+        self.sessions
+            .lock()
+            .await
+            .insert(session_id, managed.clone());
 
         if let Some(stdin_str) = options.stdin {
             if stdin_str.is_empty() {
@@ -470,7 +478,9 @@ impl ProcessManager {
             .cloned()
             .ok_or_else(|| format!("Unknown or expired shell session ID: {session_id}"))?;
 
-        let max_tokens = max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS).max(100);
+        let max_tokens = max_output_tokens
+            .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+            .max(100);
 
         if terminate {
             let elapsed = managed.started_at.elapsed().as_secs_f64();
@@ -595,12 +605,16 @@ Output:
             if unique_ids.len() == 1 {
                 return Ok(body);
             }
-            sections.push(format!("=== Session {sid} ===
-{body}"));
+            sections.push(format!(
+                "=== Session {sid} ===
+{body}"
+            ));
         }
-        Ok(sections.join("
+        Ok(sections.join(
+            "
 
-"))
+",
+        ))
     }
 
     fn format_output_with_spill(&self, session_id: i64, raw: &str, max_tokens: usize) -> String {
@@ -618,8 +632,10 @@ Output:
                 log_path.display()
             )
         } else {
-            format!("{truncated}
-[total_lines={total_lines}]")
+            format!(
+                "{truncated}
+[total_lines={total_lines}]"
+            )
         }
     }
 
@@ -748,7 +764,10 @@ mod tests {
     async fn test_exec_and_write_stdin() {
         let tmp = TempDir::new().unwrap();
         let mgr = ProcessManager::new(tmp.path().to_path_buf(), "/bin/bash".into());
-        let out = mgr.exec_command(shell_opts("echo hello-rust-pty")).await.unwrap();
+        let out = mgr
+            .exec_command(shell_opts("echo hello-rust-pty"))
+            .await
+            .unwrap();
         assert!(out.contains("Process exited with code 0"));
         assert!(out.contains("hello-rust-pty"));
         assert_eq!(mgr.active_session_count().await, 0);
@@ -763,7 +782,10 @@ mod tests {
         let payload2 = "line1\nline2 'single' \"double\" \\backslash";
         let payload3 = "; echo injected && || | > /dev/null";
         let out = mgr
-            .exec_command(argv_opts("printf", &["%s|%s|%s", payload1, payload2, payload3]))
+            .exec_command(argv_opts(
+                "printf",
+                &["%s|%s|%s", payload1, payload2, payload3],
+            ))
             .await
             .unwrap();
         assert!(out.contains("Process exited with code 0"), "out={out}");
@@ -784,7 +806,10 @@ mod tests {
         opts.stdin = Some(payload.to_owned());
         let out = mgr.exec_command(opts).await.unwrap();
         assert!(out.contains("Process exited with code 0"), "out={out}");
-        assert!(out.contains(payload), "expected stdin echoed verbatim, got: {out}");
+        assert!(
+            out.contains(payload),
+            "expected stdin echoed verbatim, got: {out}"
+        );
         assert_eq!(mgr.active_session_count().await, 0);
         mgr.close_all().await;
     }
@@ -813,13 +838,19 @@ mod tests {
         let mut argv = argv_opts("printenv", &["MEKUGI_TEST_A"]);
         argv.env = Some(env.clone());
         let out_argv = mgr.exec_command(argv).await.unwrap();
-        assert!(out_argv.contains("Process exited with code 0"), "out={out_argv}");
+        assert!(
+            out_argv.contains("Process exited with code 0"),
+            "out={out_argv}"
+        );
         assert!(out_argv.contains("alpha-123"), "out={out_argv}");
 
         let mut shell = shell_opts("printf '%s|%s' \"$MEKUGI_TEST_A\" \"$MEKUGI_TEST_B\"");
         shell.env = Some(env);
         let out_shell = mgr.exec_command(shell).await.unwrap();
-        assert!(out_shell.contains("Process exited with code 0"), "out={out_shell}");
+        assert!(
+            out_shell.contains("Process exited with code 0"),
+            "out={out_shell}"
+        );
         assert!(out_shell.contains("alpha-123|beta $raw"), "out={out_shell}");
 
         mgr.close_all().await;
@@ -858,7 +889,10 @@ mod tests {
         let mut opts = argv_opts("cat", &[]);
         opts.yield_time_ms = Some(100);
         let out = mgr.exec_command(opts).await.unwrap();
-        assert!(out.contains("Process running with session ID "), "out={out}");
+        assert!(
+            out.contains("Process running with session ID "),
+            "out={out}"
+        );
         let sid_str = out
             .lines()
             .find_map(|l| l.strip_prefix("Process running with session ID "))
@@ -910,14 +944,23 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mgr = ProcessManager::new(tmp.path().to_path_buf(), "/bin/bash".into());
-        let pipe_out = mgr.exec_command(argv_opts("bin/hello.sh", &[])).await.unwrap();
-        assert!(pipe_out.contains("Process exited with code 0"), "out={pipe_out}");
+        let pipe_out = mgr
+            .exec_command(argv_opts("bin/hello.sh", &[]))
+            .await
+            .unwrap();
+        assert!(
+            pipe_out.contains("Process exited with code 0"),
+            "out={pipe_out}"
+        );
         assert!(pipe_out.contains("rel-tool-ok"), "out={pipe_out}");
 
         let mut tty_opts = argv_opts("bin/hello.sh", &[]);
         tty_opts.tty = true;
         let tty_out = mgr.exec_command(tty_opts).await.unwrap();
-        assert!(tty_out.contains("Process exited with code 0"), "out={tty_out}");
+        assert!(
+            tty_out.contains("Process exited with code 0"),
+            "out={tty_out}"
+        );
         assert!(tty_out.contains("rel-tool-ok"), "out={tty_out}");
         mgr.close_all().await;
     }
@@ -926,7 +969,10 @@ mod tests {
     fn test_build_env_scrubs_daemon_vars_and_allows_explicit_override() {
         let base = vec![
             ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
-            ("DEVBOX_INTERNAL_TOKEN".to_owned(), "super-secret".to_owned()),
+            (
+                "DEVBOX_INTERNAL_TOKEN".to_owned(),
+                "super-secret".to_owned(),
+            ),
             ("DEVBOX_PORT".to_owned(), "8080".to_owned()),
             ("NOTIFY_SOCKET".to_owned(), "/run/systemd/notify".to_owned()),
             ("WATCHDOG_USEC".to_owned(), "30000000".to_owned()),
@@ -935,9 +981,13 @@ mod tests {
         extra.insert("DEVBOX_PORT".to_owned(), "9090".to_owned());
         extra.insert("CUSTOM_VAR".to_owned(), "ok".to_owned());
 
-        let env = ProcessManager::build_env_from(base, Path::new("/tmp/session"), None, Some(&extra));
+        let env =
+            ProcessManager::build_env_from(base, Path::new("/tmp/session"), None, Some(&extra));
         assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
-        assert_eq!(env.get("SESSION_TMP").map(String::as_str), Some("/tmp/session"));
+        assert_eq!(
+            env.get("SESSION_TMP").map(String::as_str),
+            Some("/tmp/session")
+        );
         assert_eq!(env.get("CUSTOM_VAR").map(String::as_str), Some("ok"));
         assert_eq!(env.get("DEVBOX_PORT").map(String::as_str), Some("9090"));
         assert!(!env.contains_key("DEVBOX_INTERNAL_TOKEN"));
@@ -1018,7 +1068,10 @@ mod tests {
             .await
             .unwrap();
         assert!(any_out.contains("fast-done"), "any_out={any_out}");
-        assert!(any_out.contains("Process exited with code 0"), "any_out={any_out}");
+        assert!(
+            any_out.contains("Process exited with code 0"),
+            "any_out={any_out}"
+        );
         assert!(any_out.contains(&format!("Process running with session ID {sid_slow}")));
 
         // Empty chars without terminate must be rejected in favor of wait_command
@@ -1038,7 +1091,10 @@ mod tests {
             .write_stdin(sid_slow, "", None, None, true)
             .await
             .unwrap();
-        assert!(term_out.contains("Process terminated"), "term_out={term_out}");
+        assert!(
+            term_out.contains("Process terminated"),
+            "term_out={term_out}"
+        );
         assert_eq!(mgr.active_session_count().await, 0);
     }
 

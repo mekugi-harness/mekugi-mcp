@@ -131,7 +131,9 @@ impl GrpcPool {
 
         for _ in 0..pool_size {
             let mut endpoint = Endpoint::from_shared(endpoint_uri.clone())
-                .map_err(|e| ConfigError::Invalid(format!("invalid gRPC target '{}': {e}", cfg.target)))?
+                .map_err(|e| {
+                    ConfigError::Invalid(format!("invalid gRPC target '{}': {e}", cfg.target))
+                })?
                 .connect_timeout(CONNECT_TIMEOUT)
                 .tcp_nodelay(true)
                 .tcp_keepalive(Some(TCP_KEEPALIVE))
@@ -232,14 +234,16 @@ impl HttpBoxClient {
                 path: ca_path.clone(),
                 source,
             })?;
-            let cert = reqwest::Certificate::from_pem(&pem).map_err(|e| {
-                ConfigError::Invalid(format!("invalid CA cert '{ca_path}': {e}"))
-            })?;
+            let cert = reqwest::Certificate::from_pem(&pem)
+                .map_err(|e| ConfigError::Invalid(format!("invalid CA cert '{ca_path}': {e}")))?;
             builder = builder.add_root_certificate(cert);
         }
 
         let client = builder.build().map_err(|e| {
-            ConfigError::Invalid(format!("failed to build HTTP client for '{}': {e}", cfg.name))
+            ConfigError::Invalid(format!(
+                "failed to build HTTP client for '{}': {e}",
+                cfg.name
+            ))
         })?;
 
         Ok(Self {
@@ -405,10 +409,13 @@ impl BoxNode {
                     },
                     timeout,
                 );
-                let resp = client.exec(req).await.map_err(|status| TransportError::Grpc {
-                    box_name: self.config.name.clone(),
-                    message: format!("{}: {}", status.code(), status.message()),
-                })?;
+                let resp = client
+                    .exec(req)
+                    .await
+                    .map_err(|status| TransportError::Grpc {
+                        box_name: self.config.name.clone(),
+                        message: format!("{}: {}", status.code(), status.message()),
+                    })?;
                 let body = resp.into_inner();
                 Ok(ExecOutcome {
                     box_name: self.config.name.clone(),
@@ -504,10 +511,13 @@ impl BoxNode {
                     },
                     timeout,
                 );
-                let resp = client.wait(req).await.map_err(|status| TransportError::Grpc {
-                    box_name: self.config.name.clone(),
-                    message: format!("{}: {}", status.code(), status.message()),
-                })?;
+                let resp = client
+                    .wait(req)
+                    .await
+                    .map_err(|status| TransportError::Grpc {
+                        box_name: self.config.name.clone(),
+                        message: format!("{}: {}", status.code(), status.message()),
+                    })?;
                 let body = resp.into_inner();
                 Ok(ExecOutcome {
                     box_name: self.config.name.clone(),
@@ -656,10 +666,13 @@ impl BoxNode {
             BoxTransport::Grpc(pool) => {
                 let mut client = pool.next_client();
                 let req = pool.build_request(pb::GetInfoRequest {}, timeout);
-                let resp = client.get_info(req).await.map_err(|status| TransportError::Grpc {
-                    box_name: self.config.name.clone(),
-                    message: format!("{}: {}", status.code(), status.message()),
-                })?;
+                let resp = client
+                    .get_info(req)
+                    .await
+                    .map_err(|status| TransportError::Grpc {
+                        box_name: self.config.name.clone(),
+                        message: format!("{}: {}", status.code(), status.message()),
+                    })?;
                 let info = resp.into_inner();
                 Ok(BoxInfo {
                     status: info.status,
@@ -818,7 +831,9 @@ impl BoxNode {
         Fut: std::future::Future<Output = Result<Vec<u8>, String>> + Send + 'static,
     {
         let BoxTransport::Grpc(pool) = &self.transport else {
-            return self.exec(code, yield_time_ms, max_output_tokens, workdir).await;
+            return self
+                .exec(code, yield_time_ms, max_output_tokens, workdir)
+                .await;
         };
 
         let clamped_yield = yield_time_ms.min(self.max_yield_time_ms);
@@ -826,13 +841,15 @@ impl BoxNode {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<pb::ExecStreamClientMsg>(32);
         let start_msg = pb::ExecStreamClientMsg {
-            msg: Some(pb::exec_stream_client_msg::Msg::Start(pb::ExecStreamStart {
-                code: code.clone(),
-                yield_time_ms: clamped_yield,
-                max_output_tokens,
-                extra_tools,
-                workdir: workdir.clone(),
-            })),
+            msg: Some(pb::exec_stream_client_msg::Msg::Start(
+                pb::ExecStreamStart {
+                    code: code.clone(),
+                    yield_time_ms: clamped_yield,
+                    max_output_tokens,
+                    extra_tools,
+                    workdir: workdir.clone(),
+                },
+            )),
         };
         let _ = tx.send(start_msg).await;
 
@@ -848,7 +865,9 @@ impl BoxNode {
         let mut inbound = match tokio::time::timeout(timeout, client.exec_stream(req)).await {
             Ok(Ok(resp)) => resp.into_inner(),
             Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => {
-                return self.exec(code, yield_time_ms, max_output_tokens, workdir).await;
+                return self
+                    .exec(code, yield_time_ms, max_output_tokens, workdir)
+                    .await;
             }
             Ok(Err(status)) => {
                 return Err(TransportError::Grpc {
@@ -869,7 +888,9 @@ impl BoxNode {
         while let Some(msg) = match tokio::time::timeout_at(deadline, inbound.message()).await {
             Ok(Ok(m)) => m,
             Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => {
-                return self.exec(code, yield_time_ms, max_output_tokens, workdir).await;
+                return self
+                    .exec(code, yield_time_ms, max_output_tokens, workdir)
+                    .await;
             }
             Ok(Err(status)) => {
                 return Err(TransportError::Grpc {

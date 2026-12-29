@@ -259,7 +259,9 @@ impl SbxManager {
         let start = Instant::now();
         let refresh_res = tokio::time::timeout(timeout, self.refresh_now()).await;
         if refresh_res.is_err() {
-            warn!("Timed out refreshing Docker Cloud Sandboxes during list_boxes; serving cached snapshot");
+            warn!(
+                "Timed out refreshing Docker Cloud Sandboxes during list_boxes; serving cached snapshot"
+            );
         } else if let Ok(Err(err)) = refresh_res {
             warn!("Failed refreshing Docker Cloud Sandboxes during list_boxes: {err}");
         }
@@ -336,7 +338,13 @@ impl SbxManager {
         })?;
 
         session
-            .wait(box_name, cell_id, yield_time_ms, max_output_tokens, terminate)
+            .wait(
+                box_name,
+                cell_id,
+                yield_time_ms,
+                max_output_tokens,
+                terminate,
+            )
             .await
             .map_err(|message| TransportError::Remote {
                 box_name: box_name.to_owned(),
@@ -561,7 +569,9 @@ impl SbxManager {
                     .and_then(Value::as_u64)
                     .and_then(|p| u16::try_from(p).ok())
                     .filter(|&p| p > 0)
-                    .ok_or_else(|| "sbx.expose_port requires a valid TCP port (1-65535)".to_owned())?;
+                    .ok_or_else(|| {
+                        "sbx.expose_port requires a valid TCP port (1-65535)".to_owned()
+                    })?;
                 let id = self.resolve_sandbox_resource_id(target).await?;
                 let exposed = self
                     .client
@@ -702,7 +712,10 @@ fn choose_box_name(rec: &SandboxRecord, used: &HashSet<String>) -> String {
     } else {
         short_uid
     };
-    let head: String = base.chars().take(64usize.saturating_sub(suffix.len() + 1)).collect();
+    let head: String = base
+        .chars()
+        .take(64usize.saturating_sub(suffix.len() + 1))
+        .collect();
     let candidate = format!("{head}-{suffix}");
     if !used.contains(&candidate) {
         return candidate;
@@ -788,10 +801,7 @@ fn record_to_box_status(
         .map(|e| e.uri.clone())
         .unwrap_or_else(|| format!("sbx://{}", rec.resource_id()));
 
-    let error = rec
-        .failure
-        .as_ref()
-        .and_then(|f| f.message.clone());
+    let error = rec.failure.as_ref().and_then(|f| f.message.clone());
 
     BoxStatus {
         name: box_name.to_owned(),
@@ -802,7 +812,10 @@ fn record_to_box_status(
         latency_ms: latency_ms.round() as u64,
         description: Some(desc_parts.join(" | ")),
         labels,
-        hostname: rec.display_name.clone().or_else(|| Some(rec.resource_id().to_owned())),
+        hostname: rec
+            .display_name
+            .clone()
+            .or_else(|| Some(rec.resource_id().to_owned())),
         os: rec
             .core
             .platform

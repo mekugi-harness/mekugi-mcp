@@ -60,7 +60,8 @@ impl SbxConfig {
         if matches!(enabled_raw.as_deref(), Some("0" | "false" | "no" | "off")) {
             return Ok(None);
         }
-        let explicitly_enabled = matches!(enabled_raw.as_deref(), Some("1" | "true" | "yes" | "on"));
+        let explicitly_enabled =
+            matches!(enabled_raw.as_deref(), Some("1" | "true" | "yes" | "on"));
 
         let access_token = std::env::var("DOCKER_ACCESS_TOKEN")
             .ok()
@@ -535,16 +536,13 @@ impl SbxClient {
             body.insert("displayName".into(), Value::String(name));
         }
 
-        let effective_image = params
-            .image
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                if params.kits.is_empty() {
-                    self.config.default_image.clone()
-                } else {
-                    None
-                }
-            });
+        let effective_image = params.image.filter(|s| !s.trim().is_empty()).or_else(|| {
+            if params.kits.is_empty() {
+                self.config.default_image.clone()
+            } else {
+                None
+            }
+        });
 
         if let Some(image) = effective_image {
             // Docker Cloud Sandboxes distinguishes managed image resource names
@@ -565,11 +563,7 @@ impl SbxClient {
                 .collect();
             body.insert("kits".into(), Value::Array(kits_json));
         } else if !body.contains_key("image") && !body.contains_key("imageRef") {
-            let default_kit = self
-                .config
-                .default_kit
-                .as_deref()
-                .unwrap_or("shell");
+            let default_kit = self.config.default_kit.as_deref().unwrap_or("shell");
             body.insert(
                 "kits".into(),
                 json!([{ "artifact": { "ref": default_kit } }]),
@@ -678,11 +672,7 @@ impl SbxClient {
         Ok(())
     }
 
-    pub async fn expose_port(
-        &self,
-        sandbox_id: &str,
-        port: u16,
-    ) -> Result<SandboxPort, SbxError> {
+    pub async fn expose_port(&self, sandbox_id: &str, port: u16) -> Result<SandboxPort, SbxError> {
         let id = sandbox_id.strip_prefix("sandboxes/").unwrap_or(sandbox_id);
         let headers = self.mgmt_headers(None).await?;
         let url = format!("{}/v1/sandboxes/{id}/ports", self.config.base_url);
@@ -959,10 +949,7 @@ impl SbxClient {
         if let Some(cursor) = resume_from.filter(|s| !s.is_empty()) {
             req = req.query(&[("resumeFrom", cursor)]);
         }
-        let resp = Self::check_response(
-            req.send().await?,
-        )
-        .await?;
+        let resp = Self::check_response(req.send().await?).await?;
         let text = resp.text().await.unwrap_or_default();
         let mut out = String::new();
         let mut next_resume_from: Option<String> = None;
@@ -991,7 +978,8 @@ impl SbxClient {
                     }
                 }
                 if let Some(ex) = val.get("exited") {
-                    exit_code = Some(ex.get("exitCode").and_then(Value::as_i64).unwrap_or(0) as i32);
+                    exit_code =
+                        Some(ex.get("exitCode").and_then(Value::as_i64).unwrap_or(0) as i32);
                 }
                 if let Some(data) = val.get("output").and_then(Value::as_str) {
                     out.push_str(data);

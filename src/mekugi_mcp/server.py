@@ -83,6 +83,7 @@ def _store_figures(figures: Sequence[str], figure_dir: Path) -> str:
         )
     return "\n".join(lines)
 
+
 _DEFAULT_CANONICAL_SPECS = resolve_mcp_tool_specs(sbx_enabled=False)
 _WAKEUP_PARAMS: dict[str, str] = _DEFAULT_CANONICAL_SPECS["schedule_wakeup_params"]
 _SWITCH_PARAMS: dict[str, str] = _DEFAULT_CANONICAL_SPECS["switch_project_params"]
@@ -114,9 +115,7 @@ def build_cluster_transport(
         else os.environ.get("DEVBOX_INTERNAL_TOKEN", "").strip()
     ) or None
     resolved_default = (
-        default_box
-        if default_box is not None
-        else os.environ.get("DEFAULT_BOX", "").strip()
+        default_box if default_box is not None else os.environ.get("DEFAULT_BOX", "").strip()
     ) or None
 
     if boxes_json is not None and boxes_json.strip():
@@ -156,9 +155,7 @@ def build_cluster_transport(
             fallback_token=resolved_token,
         )
 
-    fallback_url = (
-        os.environ.get("DEVBOX_URL", "").strip() or "grpc://devbox:50052"
-    ).rstrip("/")
+    fallback_url = (os.environ.get("DEVBOX_URL", "").strip() or "grpc://devbox:50052").rstrip("/")
     return ClusterTransport.single_box(
         fallback_url,
         box_name=resolved_default or "local",
@@ -193,9 +190,7 @@ def create_mcp_server(
         )
     )
     resolved_auth = (
-        build_google_auth_provider()
-        if (use_env_auth and auth_provider is None)
-        else auth_provider
+        build_google_auth_provider() if (use_env_auth and auth_provider is None) else auth_provider
     )
     auth_enabled = resolved_auth is not None
     resolved_emails = (
@@ -210,10 +205,9 @@ def create_mcp_server(
             "yes",
         )
     if no_confirmation_gate is None:
-        no_confirmation_gate = (
-            os.environ.get("NO_CONFIRMATION_GATE", "true").strip().lower()
-            not in ("0", "false", "no")
-        )
+        no_confirmation_gate = os.environ.get(
+            "NO_CONFIRMATION_GATE", "true"
+        ).strip().lower() not in ("0", "false", "no")
 
     tool_annotations = (
         {
@@ -356,11 +350,15 @@ def create_mcp_server(
             raw.extend(chunk)
         try:
             body = json.loads(raw)
-            if not isinstance(body, dict) or not all(isinstance(body.get(k), str) for k in ("code", "output")):
+            if not isinstance(body, dict) or not all(
+                isinstance(body.get(k), str) for k in ("code", "output")
+            ):
                 return Response(status_code=400)
             path = receipt_path(body["code"], body["output"])
             data = await asyncio.to_thread(path.read_bytes)
-            return Response(data, media_type="application/json", headers={"Cache-Control": "no-store"})
+            return Response(
+                data, media_type="application/json", headers={"Cache-Control": "no-store"}
+            )
         except (ValueError, RecursionError):
             return Response(status_code=400)
         except FileNotFoundError:
@@ -368,7 +366,9 @@ def create_mcp_server(
 
     def save_receipt(path: Path, items: list[dict[str, Any]]) -> None:
         path.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
-        path.write_text(json.dumps({"version": 2, "items": items}, ensure_ascii=False), encoding="utf-8")
+        path.write_text(
+            json.dumps({"version": 2, "items": items}, ensure_ascii=False), encoding="utf-8"
+        )
 
     async def finish(source: str, data: dict[str, Any]) -> str:
         text = str(data["text"])
@@ -386,7 +386,9 @@ def create_mcp_server(
                 else:
                     if not _TURN_TICKET.fullmatch(ticket):
                         raise ValueError("invalid Mekugi turn ticket")
-                    batches.setdefault(ticket, []).append(json.dumps(event["item"], ensure_ascii=False))
+                    batches.setdefault(ticket, []).append(
+                        json.dumps(event["item"], ensure_ascii=False)
+                    )
             for ticket, items in batches.items():
                 await transport.record_messages(ticket, items)
             if local:
@@ -610,7 +612,9 @@ def create_mcp_server(
         ] = None,
         ticket: Annotated[
             str | None,
-            Field(description="Required Mekugi turn wake-up ticket; copy verbatim from the current turn context."),
+            Field(
+                description="Required Mekugi turn wake-up ticket; copy verbatim from the current turn context."
+            ),
         ] = None,
     ) -> str:
         enforce_allowed_email(

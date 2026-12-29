@@ -3,8 +3,8 @@ pub mod pb {
     tonic::include_proto!("mekugi.devbox.v1");
 }
 
-pub mod cells;
 pub mod box_client;
+pub mod cells;
 pub mod cluster;
 pub mod config;
 pub mod grpc_server;
@@ -60,7 +60,8 @@ mod tests {
                     cell_id: "cell-77".into(),
                     status: "yielded".into(),
                     text: "Wall time: 0.0500 seconds
-Script running with cell ID cell-77".into(),
+Script running with cell ID cell-77"
+                        .into(),
                     more_output: false,
                     error_text: None,
                     figures: vec![],
@@ -253,7 +254,10 @@ Script running with cell ID cell-77".into(),
         let cluster = Arc::new(ClusterManager::new(cfg, None).unwrap());
 
         // Warm up the single HTTP/2 channel on alpha.
-        let warm = cluster.exec(None, "FAST".into(), 5000, 1000, None).await.unwrap();
+        let warm = cluster
+            .exec(None, "FAST".into(), 5000, 1000, None)
+            .await
+            .unwrap();
         assert_eq!(warm.text, "fast-done:alpha");
 
         // Fire a 350ms slow RPC and a fast RPC concurrently on the SAME single HTTP/2 channel.

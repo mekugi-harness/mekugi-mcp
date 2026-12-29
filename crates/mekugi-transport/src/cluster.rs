@@ -56,14 +56,13 @@ impl ClusterManager {
         }
 
         let sbx = match sbx_config {
-            Some(cfg) => Some(
-                SbxManager::new(cfg, order.iter().cloned())
-                    .map_err(|e| TransportError::Remote {
-                        box_name: "docker-sandboxes".into(),
-                        status: "500".into(),
-                        message: e.to_string(),
-                    })?,
-            ),
+            Some(cfg) => Some(SbxManager::new(cfg, order.iter().cloned()).map_err(|e| {
+                TransportError::Remote {
+                    box_name: "docker-sandboxes".into(),
+                    status: "500".into(),
+                    message: e.to_string(),
+                }
+            })?),
             None => None,
         };
 
@@ -142,11 +141,13 @@ impl ClusterManager {
                 )
                 .await?
             } else {
-                node.exec(code, yield_time_ms, max_output_tokens, workdir).await?
+                node.exec(code, yield_time_ms, max_output_tokens, workdir)
+                    .await?
             };
             if !outcome.cell_id.is_empty() {
                 let namespaced = format_cell_id(&node.config.name, &outcome.cell_id);
-                outcome.text = rewrite_cell_id_in_text(&outcome.text, &outcome.cell_id, &namespaced);
+                outcome.text =
+                    rewrite_cell_id_in_text(&outcome.text, &outcome.cell_id, &namespaced);
                 outcome.cell_id = namespaced;
             }
             return Ok(outcome);
@@ -191,7 +192,12 @@ impl ClusterManager {
         let (target_box, raw_cell_id) = parse_cell_route(cell_id, box_name, &self.default_box)?;
         if let Some(node) = self.boxes.get(&target_box) {
             let mut outcome = node
-                .wait(raw_cell_id.clone(), yield_time_ms, max_output_tokens, terminate)
+                .wait(
+                    raw_cell_id.clone(),
+                    yield_time_ms,
+                    max_output_tokens,
+                    terminate,
+                )
                 .await?;
             let raw_returned = if outcome.cell_id.is_empty() {
                 raw_cell_id

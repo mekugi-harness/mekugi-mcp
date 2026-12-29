@@ -92,9 +92,7 @@ fn find_subsequence(
         if pos < start {
             return None;
         }
-        if lines_equal(&lines[pos..], pattern, false)
-            || lines_equal(&lines[pos..], pattern, true)
-        {
+        if lines_equal(&lines[pos..], pattern, false) || lines_equal(&lines[pos..], pattern, true) {
             return Some(pos);
         }
         return None;
@@ -119,8 +117,16 @@ fn split_lines_exact(s: &str) -> Vec<String> {
     s.lines().map(ToOwned::to_owned).collect()
 }
 
-fn apply_hunks(original: &str, hunks: &[PatchHunk], file_label: &str) -> Result<String, PatchError> {
-    let newline = if original.contains("\r\n") { "\r\n" } else { "\n" };
+fn apply_hunks(
+    original: &str,
+    hunks: &[PatchHunk],
+    file_label: &str,
+) -> Result<String, PatchError> {
+    let newline = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let had_trailing_nl = original.ends_with("\r\n") || original.ends_with('\n');
     let mut lines = split_lines_exact(original);
     let mut cursor = 0usize;
@@ -154,15 +160,19 @@ fn apply_hunks(original: &str, hunks: &[PatchHunk], file_label: &str) -> Result<
         }
 
         let mut pos = find_subsequence(&lines, &hunk.old_lines, search_start, hunk.end_of_file);
-        if pos.is_none() && hunk.context_header.is_none() && !hunk.end_of_file && search_start > 0
-        {
+        if pos.is_none() && hunk.context_header.is_none() && !hunk.end_of_file && search_start > 0 {
             pos = find_subsequence(&lines, &hunk.old_lines, 0, false);
         }
         let Some(pos) = pos else {
-            return Err(PatchError(format!("Failed to find context in {file_label}")));
+            return Err(PatchError(format!(
+                "Failed to find context in {file_label}"
+            )));
         };
 
-        lines.splice(pos..pos + hunk.old_lines.len(), hunk.new_lines.iter().cloned());
+        lines.splice(
+            pos..pos + hunk.old_lines.len(),
+            hunk.new_lines.iter().cloned(),
+        );
         cursor = pos + hunk.new_lines.len();
     }
 
@@ -256,7 +266,11 @@ fn parse_patch(patch_text: &str, base: &Path) -> Result<Vec<PatchOp>, PatchError
                 };
                 let header = {
                     let t = rest_header.trim();
-                    if t.is_empty() { None } else { Some(t.to_owned()) }
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_owned())
+                    }
                 };
                 idx += 1;
 
@@ -322,8 +336,12 @@ fn write_exact(path: &Path, content: &str, mode_override: Option<u32>) -> Result
     let parent = path
         .parent()
         .ok_or_else(|| PatchError(format!("Invalid target path: {}", path.display())))?;
-    fs::create_dir_all(parent)
-        .map_err(|e| PatchError(format!("Failed to create directory {}: {e}", parent.display())))?;
+    fs::create_dir_all(parent).map_err(|e| {
+        PatchError(format!(
+            "Failed to create directory {}: {e}",
+            parent.display()
+        ))
+    })?;
 
     #[cfg(unix)]
     let mode = {
@@ -354,7 +372,10 @@ fn write_exact(path: &Path, content: &str, mode_override: Option<u32>) -> Result
 
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        return Err(PatchError(format!("Failed to write {}: {e}", path.display())));
+        return Err(PatchError(format!(
+            "Failed to write {}: {e}",
+            path.display()
+        )));
     }
     Ok(())
 }
@@ -406,9 +427,8 @@ pub fn apply_patch_detailed(
             }
             PatchOp::Delete { rel, target } => {
                 let before = match staged.get(&target) {
-                    Some(Some(s)) => max_receipt_bytes.and_then(|max_bytes| {
-                        (s.len() as u64 <= max_bytes).then(|| s.clone())
-                    }),
+                    Some(Some(s)) => max_receipt_bytes
+                        .and_then(|max_bytes| (s.len() as u64 <= max_bytes).then(|| s.clone())),
                     Some(None) => {
                         return Err(PatchError(format!("Cannot delete missing file: {rel}")));
                     }
@@ -452,9 +472,8 @@ pub fn apply_patch_detailed(
                         if !source.is_file() {
                             return Err(PatchError(format!("Cannot update missing file: {rel}")));
                         }
-                        fs::read_to_string(&source).map_err(|e| {
-                            PatchError(format!("Failed to read {rel}: {e}"))
-                        })?
+                        fs::read_to_string(&source)
+                            .map_err(|e| PatchError(format!("Failed to read {rel}: {e}")))?
                     }
                 };
                 let updated = if hunks.is_empty() {
@@ -562,8 +581,10 @@ pub fn apply_patch_detailed(
         format!(
             "Success. Updated the following files:
 {}",
-            summary.join("
-")
+            summary.join(
+                "
+"
+            )
         )
     };
     Ok((text, changes))
@@ -607,10 +628,7 @@ mod tests {
             tmp.path(),
         )
         .unwrap();
-        assert_eq!(
-            fs::read(tmp.path().join("win.txt")).unwrap(),
-            b"a\r\nc\r\n"
-        );
+        assert_eq!(fs::read(tmp.path().join("win.txt")).unwrap(), b"a\r\nc\r\n");
 
         // Truncated patch commits nothing
         let err = apply_patch(

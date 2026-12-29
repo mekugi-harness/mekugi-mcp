@@ -37,7 +37,10 @@ def sanitize_gemini_schema(schema: Any) -> Any:
         if key in FORBIDDEN_SCHEMA_KEYS:
             continue
         if isinstance(value, dict) and key in (
-            "properties", "patternProperties", "dependentSchemas", "dependencies"
+            "properties",
+            "patternProperties",
+            "dependentSchemas",
+            "dependencies",
         ):
             # These maps use property names or patterns as keys.
             cleaned[key] = {name: sanitize_gemini_schema(item) for name, item in value.items()}
@@ -72,6 +75,8 @@ class GeminiSchemaSanitizerMiddleware(Middleware):
         sanitized: list[Tool] = []
         for tool in tools:
             if isinstance(tool.parameters, dict):
-                tool = tool.model_copy(update={"parameters": sanitize_gemini_schema(tool.parameters)})
+                tool = tool.model_copy(
+                    update={"parameters": sanitize_gemini_schema(tool.parameters)}
+                )
             sanitized.append(tool)
         return sanitized

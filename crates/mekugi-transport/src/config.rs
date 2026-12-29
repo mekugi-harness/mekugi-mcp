@@ -97,7 +97,10 @@ impl BoxConfig {
             .clamp(1_000, HARD_MAX_YIELD_TIME_MS)
     }
 
-    pub fn resolve_token(&self, fallback_token: Option<&str>) -> Result<Option<String>, ConfigError> {
+    pub fn resolve_token(
+        &self,
+        fallback_token: Option<&str>,
+    ) -> Result<Option<String>, ConfigError> {
         if let Some(tok) = &self.token {
             let trimmed = tok.trim();
             if !trimmed.is_empty() {
@@ -186,11 +189,7 @@ impl ClusterConfig {
         Self::from_json_str(&raw)
     }
 
-    pub fn single_box(
-        name: Option<&str>,
-        target: String,
-        token: Option<String>,
-    ) -> Self {
+    pub fn single_box(name: Option<&str>, target: String, token: Option<String>) -> Self {
         let box_name = name
             .map(str::trim)
             .filter(|s| !s.is_empty())

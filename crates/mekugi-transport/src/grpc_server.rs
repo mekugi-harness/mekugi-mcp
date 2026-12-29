@@ -28,7 +28,9 @@ pub trait DevboxBackend: Send + Sync + 'static {
         _inbound: Streaming<pb::ExecStreamClientMsg>,
         _outbound: mpsc::Sender<Result<pb::ExecStreamServerMsg, Status>>,
     ) -> Result<(), Status> {
-        Err(Status::unimplemented("ExecStream is not implemented by this backend"))
+        Err(Status::unimplemented(
+            "ExecStream is not implemented by this backend",
+        ))
     }
     async fn wait(&self, req: pb::WaitRequest) -> Result<pb::WaitResponse, Status>;
     async fn record_messages(&self, _receipt: pb::UserMessages) -> Result<(), Status> {

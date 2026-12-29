@@ -144,7 +144,9 @@ impl AppState {
 impl DevboxBackend for AppState {
     async fn exec(&self, req: pb::ExecRequest) -> Result<pb::ExecResponse, Status> {
         if req.code.trim().is_empty() {
-            return Err(Status::invalid_argument("'code' must be a non-empty string"));
+            return Err(Status::invalid_argument(
+                "'code' must be a non-empty string",
+            ));
         }
         let started_ms = now_unix_ms();
         let pending_key = format!("in-flight-{}", uuid::Uuid::new_v4());
@@ -192,8 +194,8 @@ impl DevboxBackend for AppState {
                 return Err(Status::internal(e));
             }
         };
-        let is_running = matches!(outcome.status.as_str(), "running" | "yielded")
-            && !outcome.cell_id.is_empty();
+        let is_running =
+            matches!(outcome.status.as_str(), "running" | "yielded") && !outcome.cell_id.is_empty();
         {
             let mut guard = self.active_cells_meta.lock().await;
             guard.remove(&pending_key);
@@ -246,7 +248,9 @@ impl DevboxBackend for AppState {
             ));
         };
         if start.code.trim().is_empty() {
-            return Err(Status::invalid_argument("'code' must be a non-empty string"));
+            return Err(Status::invalid_argument(
+                "'code' must be a non-empty string",
+            ));
         }
 
         let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Vec<u8>, String>>>>> =
@@ -329,8 +333,8 @@ impl DevboxBackend for AppState {
             )
             .await
             .map_err(Status::internal)?;
-        let is_running = matches!(outcome.status.as_str(), "running" | "yielded")
-            && !outcome.cell_id.is_empty();
+        let is_running =
+            matches!(outcome.status.as_str(), "running" | "yielded") && !outcome.cell_id.is_empty();
         if is_running {
             self.active_cells_meta.lock().await.insert(
                 outcome.cell_id.clone(),
@@ -610,7 +614,6 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() {
-
     let filter = env::var("LOG_LEVEL").unwrap_or_else(|_| "info".into());
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
@@ -692,7 +695,10 @@ async fn main() {
     let grpc_server = if !grpc_listen.trim().is_empty() {
         match RunningGrpcServer::start(&grpc_listen, expected_token.clone(), state.clone()).await {
             Ok(srv) => {
-                info!("Rust DevboxAgent gRPC server listening on {}", srv.local_addr);
+                info!(
+                    "Rust DevboxAgent gRPC server listening on {}",
+                    srv.local_addr
+                );
                 Some(srv)
             }
             Err(e) => {

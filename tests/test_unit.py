@@ -34,7 +34,7 @@ def test_exec_tool_docs_include_argv_stdin_env() -> None:
 
 def test_exec_tool_docs_include_code_mode_client_example() -> None:
     assert "For clients already in code mode" in EXEC_TOOL_DESCRIPTION
-    assert 'text(await tools.exec_command(${JSON.stringify({ cmd })}));' in EXEC_TOOL_DESCRIPTION
+    assert "text(await tools.exec_command(${JSON.stringify({ cmd })}));" in EXEC_TOOL_DESCRIPTION
     assert "text(await tools.mcp__Devbox__exec({ code }));" in EXEC_TOOL_DESCRIPTION
     assert "For native MCP clients" in EXEC_TOOL_DESCRIPTION
 
@@ -206,7 +206,6 @@ async def test_mcp_serves_canonical_compiled_tool_descriptions() -> None:
     assert by_name["wait"] == WAIT_TOOL_DESCRIPTION
 
 
-
 @pytest.mark.asyncio
 async def test_cluster_config_env_and_routing_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -295,7 +294,9 @@ def test_exec_tool_docs_match_mekugi_code_mode_contract() -> None:
 
 
 @pytest.mark.asyncio
-async def test_nested_messages_route_through_exec_and_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_nested_messages_route_through_exec_and_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from unittest.mock import AsyncMock
 
     monkeypatch.setenv("MEKUGI_FIGURE_DIR", str(tmp_path))
@@ -316,7 +317,9 @@ async def test_nested_messages_route_through_exec_and_wait(tmp_path: Path, monke
     async with Client(mcp) as client:
         code = f'await tools.send_message_to_user_async({{ticket:"{ticket}",message:"Working"}});'
         await client.call_tool("exec", {"code": code})
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=mcp.http_app()), base_url="http://test") as web:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=mcp.http_app()), base_url="http://test"
+        ) as web:
             listed = await web.get("/processes")
             assert listed.json()["processes"][0]["processId"] == "dev:1"
             assert ticket not in listed.text
@@ -332,7 +335,9 @@ async def test_nested_messages_route_through_exec_and_wait(tmp_path: Path, monke
         assert "Receipt delivery failed: offline" in failed.content[0].text
     output = result.content[0].text
     assert "Working" not in output
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=mcp.http_app()), base_url="http://test") as web:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=mcp.http_app()), base_url="http://test"
+    ) as web:
         receipt = await web.post("/receipts/lookup", json={"code": "wait:dev:1", "output": output})
         assert receipt.json() == {"version": 2, "items": [item]}
         stale = await web.post("/receipts/lookup", json={"code": "wait:dev:2", "output": output})
@@ -469,10 +474,20 @@ async def test_processes_endpoints_track_yielded_cells_and_stop() -> None:
         default_box = "arch-dev"
         terminated: list[tuple[str, str | None, bool]] = []
 
-        async def exec(self, code: str, *, box_name=None, yield_time_ms=10_000, max_output_tokens=10_000):
+        async def exec(
+            self, code: str, *, box_name=None, yield_time_ms=10_000, max_output_tokens=10_000
+        ):
             return {"text": "Script running with cell ID arch-dev:cell-42.", "figures": []}
 
-        async def wait(self, cell_id: str, *, box_name=None, yield_time_ms=10_000, max_output_tokens=10_000, terminate=False):
+        async def wait(
+            self,
+            cell_id: str,
+            *,
+            box_name=None,
+            yield_time_ms=10_000,
+            max_output_tokens=10_000,
+            terminate=False,
+        ):
             self.terminated.append((cell_id, box_name, terminate))
             return {"text": "Terminated.", "figures": []}
 
@@ -486,7 +501,9 @@ async def test_processes_endpoints_track_yielded_cells_and_stop() -> None:
     mcp = create_mcp_server(cluster_transport=fake, use_env_auth=False)
     app = mcp.http_app(path="/mcp")
     async with Client(mcp) as client:
-        res = await client.call_tool("exec", {"code": "await tools.exec_command({ cmd: 'sleep 30' });"})
+        res = await client.call_tool(
+            "exec", {"code": "await tools.exec_command({ cmd: 'sleep 30' });"}
+        )
         assert "arch-dev:cell-42" in res.content[0].text
 
     http = TestClient(app)
