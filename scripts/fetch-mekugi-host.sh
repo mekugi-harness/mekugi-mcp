@@ -222,8 +222,26 @@ build_from_source() {
   export RUSTUP_AUTO_INSTALL=1
   local target_dir="${MEKUGI_CARGO_TARGET_DIR:-${repo_dir}/codex-rs/target}"
   echo "Building codex-code-mode-host from ${MEKUGI_REPO}@${rev:0:12}..."
-  "$cargo_cmd" build --release --manifest-path "${repo_dir}/codex-rs/Cargo.toml" \
-    --target-dir "$target_dir" -p codex-code-mode-host
+  # The pinned V8 fork uses Codex release assets, not denoland's defaults.
+  # Use the checkout's resolver to verify both artifacts against its manifest.
+  CODEX_REPO_ROOT="$repo_dir" PYTHONPATH="$repo_dir/scripts" \
+    python3 - "$cargo_cmd" "$target_dir" <<'PY'
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from codex_package.targets import TARGET_SPECS
+from codex_package.v8 import resolve_codex_v8_cargo_env
+
+cargo, target_dir = sys.argv[1:]
+host = subprocess.check_output(["rustc", "--print", "host-tuple"], text=True).strip()
+cache = Path(target_dir) / "v8-artifacts"
+os.environ.update(resolve_codex_v8_cargo_env(TARGET_SPECS[host], cache_root=cache))
+os.execlp(cargo, cargo, "build", "--release", "--locked",
+          "--manifest-path", os.environ["CODEX_REPO_ROOT"] + "/codex-rs/Cargo.toml",
+          "--target-dir", target_dir, "-p", "codex-code-mode-host")
+PY
   install_result "${target_dir}/release/codex-code-mode-host" "$rev"
 }
 

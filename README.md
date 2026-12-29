@@ -87,7 +87,10 @@ Supported target schemes: `grpc://`, `grpcs://` (native TLS + optional `ca_cert_
 Instead of running `mekugi-devbox` in Docker, you can install it directly on a Linux VPS as a **systemd** service (`Type=notify` with `sd_notify` readiness, watchdog heartbeat, and `KillMode=control-group` so stopping the unit cleanly terminates all agent shells).
 
 Building from source on Linux requires `pkg-config` and OpenSSL headers
-(`libssl-dev` on Debian and Ubuntu). The Docker builders include both.
+(`libssl-dev` on Debian and Ubuntu). If no prebuilt Code Mode host is
+available, the source build also needs Python 3.11+ to fetch and verify
+the V8 archive and bindings for the selected Mekugi revision. Both Docker
+builders include these prerequisites.
 
 By default the installer leaves the service **disabled at boot** so you can toggle direct agent control on and off whenever you want:
 

@@ -10,6 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     jq \
     libssl-dev \
     pkg-config \
+    python3 \
     unzip \
     && rm -rf /var/lib/apt/lists/*
 
