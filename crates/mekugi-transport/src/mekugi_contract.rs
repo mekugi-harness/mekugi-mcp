@@ -25,7 +25,7 @@ const EXEC_SUMMARY_LINE: &str = "Run shell commands, read/edit code and reposito
 const MCP_BRIDGE_NOTES: &str = "MCP bridge notes:\n\
 - `yield_time_ms` is capped at 25000 ms to stay within Gemini Web's tool timeout; if still running, continue with `wait` using the returned `cell_id`.\n\
 - Gemini Devbox returns text. Do not dump raw base64 via `text()`; write large data to files instead.\n\
-- Use `ui` for interactive answers. Include any returned `[Figure: <title>](mekugi:figure/<id>)` link on its own line.";
+- `[figure: ui]` means already displayed. If given a `[Figure: <title>](mekugi:figure/<id>)` link, put it on its own line.";
 
 const SBX_HELPER_SECTION: &str = "Docker Cloud Sandboxes lifecycle helpers available on global `sbx`:\n\
 - `await sbx.list()`: list active/stopped Docker Cloud Sandboxes (returns `{ box_name, name, uid, display_name, status, image, kits, cpus, memory_mib, labels, ports }`).\n\

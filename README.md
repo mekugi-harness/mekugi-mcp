@@ -173,15 +173,20 @@ to `wait` unchanged. Give `schedule_wakeup` the same ticket as `ticket`;
 only the owning thread can confirm a scheduled wake-up. An expired or
 invalid ticket fails the call without running it elsewhere.
 
-In `exec`, call `text(ui.help())` for components. The `ui` tag returns
-a saved link to put on its own line in the reply:
+In `exec`, call `text(ui.help())` for components. The `ui` tag emits a
+view and returns `undefined`:
 
 ```js
 const jobs = [{ name: "Build", minutes: 7 }];
 ui`const rows=${jobs}; <Table data={rows}/>`;
 ```
 
-Messages accept `mekugi-ui` fences. Pass JSX strings in a question’s
+With a turn ticket, `[figure: ui]` means Mekugi already displayed the
+view. Standalone calls return a saved link in the tool output. Put that
+link on its own line in the reply.
+
+For a view written directly in a message, use a `mekugi-ui` fence.
+Pass JSX strings in a question’s
 `body_ui` for an interactive view above the choices, or in an option’s
 `preview_ui` for a static preview instead of text `preview`.
 
