@@ -1,9 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::local_state::{PendingCellReceipt, finish_chunk};
+use codex_shell_command::parse_command::shlex_join;
 use codex_utils_pty::{
     ChildFds, ProcessHandle, TerminalSize, spawn_pipe_process, spawn_pty_process,
 };
@@ -55,13 +57,6 @@ pub enum WaitMode {
     All,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExecCommandResult {
-    pub formatted: String,
-    pub exit_code: Option<i32>,
-    pub output: String,
-}
-
 #[derive(Debug)]
 pub struct ExecCommandOptions {
     pub mode: ExecCommandMode,
@@ -89,9 +84,11 @@ pub fn truncate_output(text: &str, max_tokens: usize) -> String {
         .chars()
         .skip(total_chars.saturating_sub(tail))
         .collect();
-    format!("{head_str}
+    format!(
+        "{head_str}
 ...[{omitted} chars truncated]...
-{tail_str}")
+{tail_str}"
+    )
 }
 
 const SHELL_HELPER_NAMES: &[&str] = &["mcat", "mfinspect", "msymbol", "mrun"];
@@ -148,10 +145,54 @@ fn prepare_shell_helper_bin(_session_tmp: &Path) -> Option<PathBuf> {
     None
 }
 
+struct CommandReceipt {
+    ticket: uuid::Uuid,
+    started_ms: i64,
+    command: String,
+    cwd: String,
+}
+
+#[derive(Default)]
+struct SessionOutput {
+    bytes: VecDeque<u8>,
+    unread: usize,
+    receipt: Option<CommandReceipt>,
+}
+
+impl SessionOutput {
+    fn append(&mut self, chunk: &[u8]) {
+        self.bytes.extend(chunk);
+        let excess = self.bytes.len().saturating_sub(MAX_BUFFER_BYTES);
+        if excess > 0 {
+            self.bytes.drain(..excess);
+            self.unread = self.unread.saturating_sub(excess);
+        }
+    }
+
+    fn read(&mut self, terminal: bool) -> (String, Option<(CommandReceipt, VecDeque<u8>)>) {
+        let output =
+            String::from_utf8_lossy(&self.bytes.make_contiguous()[self.unread..]).into_owned();
+        let finished = if terminal {
+            self.receipt
+                .take()
+                .map(|run| (run, std::mem::take(&mut self.bytes)))
+        } else {
+            None
+        };
+        if self.receipt.is_some() {
+            self.unread = self.bytes.len();
+        } else {
+            self.bytes.clear();
+            self.unread = 0;
+        }
+        (output, finished)
+    }
+}
+
 struct ManagedSession {
     handle: ProcessHandle,
     started_at: Instant,
-    buffer: Arc<Mutex<Vec<u8>>>,
+    buffer: Arc<Mutex<SessionOutput>>,
     notify: Arc<Notify>,
     exit_rx: watch::Receiver<bool>,
     reader_task: JoinHandle<()>,
@@ -160,13 +201,34 @@ struct ManagedSession {
 }
 
 impl ManagedSession {
-    async fn drain_output(&self) -> String {
-        let mut buf = self.buffer.lock().await;
-        if buf.is_empty() {
-            return String::new();
+    async fn read_output(
+        &self,
+        observer: Option<&PendingCellReceipt>,
+        code: Option<i32>,
+    ) -> String {
+        let (output, finished) = self.buffer.lock().await.read(code.is_some());
+        if let Some((run, mut bytes)) = finished {
+            // A wait can run in a later cell or even another turn. Never
+            // attribute a background command to a different turn.
+            let owner = observer.filter(|cell| cell.ticket == run.ticket);
+            let recorder = owner.map(|cell| cell.recorder.clone()).unwrap_or_default();
+            recorder.record_run(
+                run.command,
+                Some(run.cwd.clone()),
+                code,
+                Some(&String::from_utf8_lossy(bytes.make_contiguous())),
+            );
+            if owner.is_none() {
+                let mut pending = Some(PendingCellReceipt {
+                    ticket: run.ticket,
+                    started_ms: run.started_ms,
+                    workdir: run.cwd.into(),
+                    recorder,
+                });
+                finish_chunk(&mut pending, vec![], false, None).await;
+            }
         }
-        let data = std::mem::take(&mut *buf);
-        String::from_utf8_lossy(&data).into_owned()
+        output
     }
 
     async fn abort_background_tasks(&self) {
@@ -261,7 +323,8 @@ impl ProcessManager {
             env.remove(*key);
         }
         env.insert("SESSION_TMP".into(), session_tmp.display().to_string());
-        env.entry("TERM".into()).or_insert_with(|| "xterm-256color".into());
+        env.entry("TERM".into())
+            .or_insert_with(|| "xterm-256color".into());
         if let Some(bin_dir) = helper_bin_dir {
             let bin_str = bin_dir.display().to_string();
             let current = env.get("PATH").cloned().unwrap_or_default();
@@ -283,15 +346,11 @@ impl ProcessManager {
         env
     }
 
-    #[cfg(test)]
-    pub async fn exec_command(&self, options: ExecCommandOptions) -> Result<String, String> {
-        self.exec_command_detailed(options).await.map(|r| r.formatted)
-    }
-
-    pub async fn exec_command_detailed(
+    pub async fn exec_command(
         &self,
         options: ExecCommandOptions,
-    ) -> Result<ExecCommandResult, String> {
+        recorder: Option<&PendingCellReceipt>,
+    ) -> Result<String, String> {
         if options.tty && options.stdin.is_some() {
             return Err("exec_command 'stdin' is not supported when 'tty' is true".into());
         }
@@ -341,7 +400,21 @@ impl ProcessManager {
         };
 
         let session_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let receipt = recorder.map(|cell| CommandReceipt {
+            ticket: cell.ticket,
+            started_ms: cell.started_ms,
+            command: match options.mode {
+                ExecCommandMode::Shell { cmd, .. } => cmd,
+                ExecCommandMode::Argv { program, args } => {
+                    shlex_join(&std::iter::once(program).chain(args).collect::<Vec<_>>())
+                }
+            },
+            cwd: cwd.display().to_string(),
+        });
+        let buffer = Arc::new(Mutex::new(SessionOutput {
+            receipt,
+            ..Default::default()
+        }));
         let notify = Arc::new(Notify::new());
         let (exit_watch_tx, exit_watch_rx) = watch::channel(false);
 
@@ -371,13 +444,7 @@ impl ProcessManager {
                 if let Some(chunk) = maybe_chunk
                     && !chunk.is_empty()
                 {
-                    let mut b = buf_clone.lock().await;
-                    b.extend_from_slice(&chunk);
-                    if b.len() > MAX_BUFFER_BYTES {
-                        let excess = b.len() - MAX_BUFFER_BYTES;
-                        b.drain(..excess);
-                    }
-                    drop(b);
+                    buf_clone.lock().await.append(&chunk);
                     notify_clone.notify_waiters();
                 }
             }
@@ -420,7 +487,10 @@ impl ProcessManager {
             *managed.timeout_task.lock().await = Some(handle);
         }
 
-        self.sessions.lock().await.insert(session_id, managed.clone());
+        self.sessions
+            .lock()
+            .await
+            .insert(session_id, managed.clone());
 
         if let Some(stdin_str) = options.stdin {
             if stdin_str.is_empty() {
@@ -450,13 +520,14 @@ impl ProcessManager {
             .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
             .max(100);
 
-        self.wait_for_session_detailed(session_id, managed, wait_ms, max_tokens)
+        self.wait_for_session(session_id, managed, wait_ms, max_tokens, recorder)
             .await
     }
 
     pub async fn write_stdin(
         &self,
         session_id: i64,
+        recorder: Option<&PendingCellReceipt>,
         chars: &str,
         yield_time_ms: Option<u64>,
         max_output_tokens: Option<usize>,
@@ -470,13 +541,15 @@ impl ProcessManager {
             .cloned()
             .ok_or_else(|| format!("Unknown or expired shell session ID: {session_id}"))?;
 
-        let max_tokens = max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS).max(100);
+        let max_tokens = max_output_tokens
+            .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+            .max(100);
 
         if terminate {
             let elapsed = managed.started_at.elapsed().as_secs_f64();
             managed.terminate().await;
             self.sessions.lock().await.remove(&session_id);
-            let raw_output = managed.drain_output().await;
+            let raw_output = managed.read_output(recorder, Some(-1)).await;
             let output = self.format_output_with_spill(session_id, &raw_output, max_tokens);
             return Ok(format!(
                 "Wall time: {elapsed:.4} seconds
@@ -495,13 +568,14 @@ Output:
 
         let wait_ms = yield_time_ms.unwrap_or(250).min(MAX_SHELL_YIELD_TIME_MS);
 
-        self.wait_for_session(session_id, managed, wait_ms, max_tokens)
+        self.wait_for_session(session_id, managed, wait_ms, max_tokens, recorder)
             .await
     }
 
     pub async fn wait_command(
         &self,
         session_ids: &[i64],
+        recorder: Option<&PendingCellReceipt>,
         wait_mode: WaitMode,
         max_output_tokens: Option<usize>,
     ) -> Result<String, String> {
@@ -569,11 +643,11 @@ Output:
         let mut sections = Vec::with_capacity(entries.len());
         for (sid, managed) in entries {
             let elapsed = managed.started_at.elapsed().as_secs_f64();
-            let raw_output = managed.drain_output().await;
-            let output = self.format_output_with_spill(sid, &raw_output, per_session_tokens);
             let exited = *managed.exit_rx.borrow() || managed.handle.has_exited();
-            let body = if exited {
-                let code = managed.handle.exit_code().unwrap_or(-1);
+            let code = exited.then(|| managed.handle.exit_code().unwrap_or(-1));
+            let raw_output = managed.read_output(recorder, code).await;
+            let output = self.format_output_with_spill(sid, &raw_output, per_session_tokens);
+            let body = if let Some(code) = code {
                 let mut map = self.sessions.lock().await;
                 if let Some(removed) = map.remove(&sid) {
                     removed.abort_background_tasks().await;
@@ -595,12 +669,16 @@ Output:
             if unique_ids.len() == 1 {
                 return Ok(body);
             }
-            sections.push(format!("=== Session {sid} ===
-{body}"));
+            sections.push(format!(
+                "=== Session {sid} ===
+{body}"
+            ));
         }
-        Ok(sections.join("
+        Ok(sections.join(
+            "
 
-"))
+",
+        ))
     }
 
     fn format_output_with_spill(&self, session_id: i64, raw: &str, max_tokens: usize) -> String {
@@ -618,8 +696,10 @@ Output:
                 log_path.display()
             )
         } else {
-            format!("{truncated}
-[total_lines={total_lines}]")
+            format!(
+                "{truncated}
+[total_lines={total_lines}]"
+            )
         }
     }
 
@@ -629,19 +709,8 @@ Output:
         managed: Arc<ManagedSession>,
         wait_ms: u64,
         max_tokens: usize,
+        recorder: Option<&PendingCellReceipt>,
     ) -> Result<String, String> {
-        self.wait_for_session_detailed(session_id, managed, wait_ms, max_tokens)
-            .await
-            .map(|r| r.formatted)
-    }
-
-    async fn wait_for_session_detailed(
-        &self,
-        session_id: i64,
-        managed: Arc<ManagedSession>,
-        wait_ms: u64,
-        max_tokens: usize,
-    ) -> Result<ExecCommandResult, String> {
         let deadline = Instant::now() + Duration::from_millis(wait_ms);
         let mut exit_watch = managed.exit_rx.clone();
         loop {
@@ -666,30 +735,21 @@ Output:
         }
 
         let elapsed = managed.started_at.elapsed().as_secs_f64();
-        let raw_output = managed.drain_output().await;
+        let code = (*exit_watch.borrow() || managed.handle.has_exited())
+            .then(|| managed.handle.exit_code().unwrap_or(-1));
+        let raw_output = managed.read_output(recorder, code).await;
         let output = self.format_output_with_spill(session_id, &raw_output, max_tokens);
-
-        if *exit_watch.borrow() || managed.handle.has_exited() {
-            let code = managed.handle.exit_code().unwrap_or(-1);
-            let mut map = self.sessions.lock().await;
-            if let Some(removed) = map.remove(&session_id) {
+        if let Some(code) = code {
+            if let Some(removed) = self.sessions.lock().await.remove(&session_id) {
                 removed.abort_background_tasks().await;
             }
-            Ok(ExecCommandResult {
-                formatted: format!(
-                    "Wall time: {elapsed:.4} seconds\nProcess exited with code {code}\nOutput:\n{output}"
-                ),
-                exit_code: Some(code),
-                output,
-            })
+            Ok(format!(
+                "Wall time: {elapsed:.4} seconds\nProcess exited with code {code}\nOutput:\n{output}"
+            ))
         } else {
-            Ok(ExecCommandResult {
-                formatted: format!(
-                    "Wall time: {elapsed:.4} seconds\nProcess running with session ID {session_id}\nOutput:\n{output}"
-                ),
-                exit_code: None,
-                output,
-            })
+            Ok(format!(
+                "Wall time: {elapsed:.4} seconds\nProcess running with session ID {session_id}\nOutput:\n{output}"
+            ))
         }
     }
 
@@ -748,7 +808,10 @@ mod tests {
     async fn test_exec_and_write_stdin() {
         let tmp = TempDir::new().unwrap();
         let mgr = ProcessManager::new(tmp.path().to_path_buf(), "/bin/bash".into());
-        let out = mgr.exec_command(shell_opts("echo hello-rust-pty")).await.unwrap();
+        let out = mgr
+            .exec_command(shell_opts("echo hello-rust-pty"), None)
+            .await
+            .unwrap();
         assert!(out.contains("Process exited with code 0"));
         assert!(out.contains("hello-rust-pty"));
         assert_eq!(mgr.active_session_count().await, 0);
@@ -763,7 +826,10 @@ mod tests {
         let payload2 = "line1\nline2 'single' \"double\" \\backslash";
         let payload3 = "; echo injected && || | > /dev/null";
         let out = mgr
-            .exec_command(argv_opts("printf", &["%s|%s|%s", payload1, payload2, payload3]))
+            .exec_command(
+                argv_opts("printf", &["%s|%s|%s", payload1, payload2, payload3]),
+                None,
+            )
             .await
             .unwrap();
         assert!(out.contains("Process exited with code 0"), "out={out}");
@@ -782,9 +848,12 @@ mod tests {
         let payload = "hello\n$HOME `backticks` 日本語 🚀\n";
         let mut opts = argv_opts("cat", &[]);
         opts.stdin = Some(payload.to_owned());
-        let out = mgr.exec_command(opts).await.unwrap();
+        let out = mgr.exec_command(opts, None).await.unwrap();
         assert!(out.contains("Process exited with code 0"), "out={out}");
-        assert!(out.contains(payload), "expected stdin echoed verbatim, got: {out}");
+        assert!(
+            out.contains(payload),
+            "expected stdin echoed verbatim, got: {out}"
+        );
         assert_eq!(mgr.active_session_count().await, 0);
         mgr.close_all().await;
     }
@@ -795,7 +864,7 @@ mod tests {
         let mgr = ProcessManager::new(tmp.path().to_path_buf(), "/bin/bash".into());
         let mut opts = argv_opts("cat", &[]);
         opts.stdin = Some(String::new());
-        let out = mgr.exec_command(opts).await.unwrap();
+        let out = mgr.exec_command(opts, None).await.unwrap();
         assert!(out.contains("Process exited with code 0"), "out={out}");
         assert_eq!(mgr.active_session_count().await, 0);
         mgr.close_all().await;
@@ -812,14 +881,20 @@ mod tests {
 
         let mut argv = argv_opts("printenv", &["MEKUGI_TEST_A"]);
         argv.env = Some(env.clone());
-        let out_argv = mgr.exec_command(argv).await.unwrap();
-        assert!(out_argv.contains("Process exited with code 0"), "out={out_argv}");
+        let out_argv = mgr.exec_command(argv, None).await.unwrap();
+        assert!(
+            out_argv.contains("Process exited with code 0"),
+            "out={out_argv}"
+        );
         assert!(out_argv.contains("alpha-123"), "out={out_argv}");
 
         let mut shell = shell_opts("printf '%s|%s' \"$MEKUGI_TEST_A\" \"$MEKUGI_TEST_B\"");
         shell.env = Some(env);
-        let out_shell = mgr.exec_command(shell).await.unwrap();
-        assert!(out_shell.contains("Process exited with code 0"), "out={out_shell}");
+        let out_shell = mgr.exec_command(shell, None).await.unwrap();
+        assert!(
+            out_shell.contains("Process exited with code 0"),
+            "out={out_shell}"
+        );
         assert!(out_shell.contains("alpha-123|beta $raw"), "out={out_shell}");
 
         mgr.close_all().await;
@@ -829,7 +904,10 @@ mod tests {
     async fn test_exec_argv_nonzero_exit_code() {
         let tmp = TempDir::new().unwrap();
         let mgr = ProcessManager::new(tmp.path().to_path_buf(), "/bin/bash".into());
-        let out = mgr.exec_command(argv_opts("false", &[])).await.unwrap();
+        let out = mgr
+            .exec_command(argv_opts("false", &[]), None)
+            .await
+            .unwrap();
         assert!(out.contains("Process exited with code 1"), "out={out}");
         mgr.close_all().await;
     }
@@ -840,7 +918,7 @@ mod tests {
         let mgr = ProcessManager::new(tmp.path().to_path_buf(), "/bin/bash".into());
         let mut opts = argv_opts("pwd", &[]);
         opts.workdir = Some("nested/sub".to_owned());
-        let out = mgr.exec_command(opts).await.unwrap();
+        let out = mgr.exec_command(opts, None).await.unwrap();
         let expected = std::fs::canonicalize(tmp.path().join("nested/sub")).unwrap();
         assert!(out.contains("Process exited with code 0"), "out={out}");
         assert!(
@@ -857,8 +935,11 @@ mod tests {
         let mgr = ProcessManager::new(tmp.path().to_path_buf(), "/bin/bash".into());
         let mut opts = argv_opts("cat", &[]);
         opts.yield_time_ms = Some(100);
-        let out = mgr.exec_command(opts).await.unwrap();
-        assert!(out.contains("Process running with session ID "), "out={out}");
+        let out = mgr.exec_command(opts, None).await.unwrap();
+        assert!(
+            out.contains("Process running with session ID "),
+            "out={out}"
+        );
         let sid_str = out
             .lines()
             .find_map(|l| l.strip_prefix("Process running with session ID "))
@@ -866,7 +947,7 @@ mod tests {
         let sid: i64 = sid_str.trim().parse().unwrap();
 
         let cont = mgr
-            .write_stdin(sid, "ping-from-write-stdin\n", Some(500), None, false)
+            .write_stdin(sid, None, "ping-from-write-stdin\n", Some(500), None, false)
             .await
             .unwrap();
         assert!(cont.contains("ping-from-write-stdin"), "cont={cont}");
@@ -878,7 +959,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mgr = ProcessManager::new(tmp.path().to_path_buf(), "/bin/bash".into());
         let err = mgr
-            .exec_command(argv_opts("__mekugi_nonexistent_bin_99999__", &[]))
+            .exec_command(argv_opts("__mekugi_nonexistent_bin_99999__", &[]), None)
             .await
             .unwrap_err();
         assert!(err.contains("Failed to spawn command"), "err={err}");
@@ -892,7 +973,7 @@ mod tests {
         let mut opts = argv_opts("cat", &[]);
         opts.tty = true;
         opts.stdin = Some("hello\n".into());
-        let err = mgr.exec_command(opts).await.unwrap_err();
+        let err = mgr.exec_command(opts, None).await.unwrap_err();
         assert!(err.contains("tty"), "err={err}");
         mgr.close_all().await;
     }
@@ -910,14 +991,23 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mgr = ProcessManager::new(tmp.path().to_path_buf(), "/bin/bash".into());
-        let pipe_out = mgr.exec_command(argv_opts("bin/hello.sh", &[])).await.unwrap();
-        assert!(pipe_out.contains("Process exited with code 0"), "out={pipe_out}");
+        let pipe_out = mgr
+            .exec_command(argv_opts("bin/hello.sh", &[]), None)
+            .await
+            .unwrap();
+        assert!(
+            pipe_out.contains("Process exited with code 0"),
+            "out={pipe_out}"
+        );
         assert!(pipe_out.contains("rel-tool-ok"), "out={pipe_out}");
 
         let mut tty_opts = argv_opts("bin/hello.sh", &[]);
         tty_opts.tty = true;
-        let tty_out = mgr.exec_command(tty_opts).await.unwrap();
-        assert!(tty_out.contains("Process exited with code 0"), "out={tty_out}");
+        let tty_out = mgr.exec_command(tty_opts, None).await.unwrap();
+        assert!(
+            tty_out.contains("Process exited with code 0"),
+            "out={tty_out}"
+        );
         assert!(tty_out.contains("rel-tool-ok"), "out={tty_out}");
         mgr.close_all().await;
     }
@@ -926,7 +1016,10 @@ mod tests {
     fn test_build_env_scrubs_daemon_vars_and_allows_explicit_override() {
         let base = vec![
             ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
-            ("DEVBOX_INTERNAL_TOKEN".to_owned(), "super-secret".to_owned()),
+            (
+                "DEVBOX_INTERNAL_TOKEN".to_owned(),
+                "super-secret".to_owned(),
+            ),
             ("DEVBOX_PORT".to_owned(), "8080".to_owned()),
             ("NOTIFY_SOCKET".to_owned(), "/run/systemd/notify".to_owned()),
             ("WATCHDOG_USEC".to_owned(), "30000000".to_owned()),
@@ -935,9 +1028,13 @@ mod tests {
         extra.insert("DEVBOX_PORT".to_owned(), "9090".to_owned());
         extra.insert("CUSTOM_VAR".to_owned(), "ok".to_owned());
 
-        let env = ProcessManager::build_env_from(base, Path::new("/tmp/session"), None, Some(&extra));
+        let env =
+            ProcessManager::build_env_from(base, Path::new("/tmp/session"), None, Some(&extra));
         assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
-        assert_eq!(env.get("SESSION_TMP").map(String::as_str), Some("/tmp/session"));
+        assert_eq!(
+            env.get("SESSION_TMP").map(String::as_str),
+            Some("/tmp/session")
+        );
         assert_eq!(env.get("CUSTOM_VAR").map(String::as_str), Some("ok"));
         assert_eq!(env.get("DEVBOX_PORT").map(String::as_str), Some("9090"));
         assert!(!env.contains_key("DEVBOX_INTERNAL_TOKEN"));
@@ -958,7 +1055,7 @@ mod tests {
         opts.stdin = Some(payload);
         opts.yield_time_ms = Some(3_000);
 
-        let out = mgr.exec_command(opts).await.unwrap();
+        let out = mgr.exec_command(opts, None).await.unwrap();
         assert!(out.contains("Process exited with code 0"), "out={out}");
         assert!(out.contains("first-line-ok"), "out={out}");
         mgr.close_all().await;
@@ -974,7 +1071,7 @@ mod tests {
         opts.yield_time_ms = Some(200);
 
         let started = Instant::now();
-        let out = mgr.exec_command(opts).await.unwrap();
+        let out = mgr.exec_command(opts, None).await.unwrap();
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "exec_command blocked past yield_time_ms: {:?}",
@@ -985,13 +1082,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wait_in_another_turn_delivers_only_to_the_launch_ticket() {
+        use codex_code_mode::receipt_delivery::ReceiptInbox;
+        use tokio::io::AsyncWriteExt;
+
+        let tmp = TempDir::new().unwrap();
+        let mgr = ProcessManager::new(tmp.path().to_path_buf(), "/bin/bash".to_owned());
+        let inbox = ReceiptInbox::bind().await.unwrap();
+        let owner = PendingCellReceipt {
+            ticket: inbox.ticket(),
+            started_ms: 1,
+            workdir: tmp.path().to_path_buf(),
+            recorder: Arc::default(),
+        };
+        let observer = PendingCellReceipt {
+            ticket: uuid::Uuid::new_v4(),
+            recorder: Arc::default(),
+            ..owner.clone()
+        };
+        let mut command = shell_opts("read input; echo done");
+        command.background = true;
+        mgr.exec_command(command, Some(&owner)).await.unwrap();
+        let sid = *mgr.sessions.lock().await.keys().next().unwrap();
+        let receive = async {
+            let (receipt, mut ack) = inbox.receive().await.unwrap();
+            ack.write_u8(1).await.unwrap();
+            receipt
+        };
+        let (result, receipt) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(
+                mgr.write_stdin(sid, Some(&observer), "ok\n", Some(5000), None, false),
+                receive
+            )
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap().contains("done"));
+        assert_eq!(receipt.items.len(), 1);
+        assert!(observer.recorder.build_items(tmp.path(), None).is_empty());
+        mgr.close_all().await;
+    }
+
+    #[tokio::test]
     async fn test_background_wait_command_and_terminate() {
         let tmp = TempDir::new().unwrap();
         let mgr = ProcessManager::new(tmp.path().to_path_buf(), "/bin/bash".to_owned());
 
-        let mut fast = shell_opts("sleep 0.15 && echo fast-done");
+        let recorder = PendingCellReceipt {
+            ticket: uuid::Uuid::new_v4(),
+            started_ms: 1,
+            workdir: tmp.path().to_path_buf(),
+            recorder: Arc::default(),
+        };
+        let mut fast = shell_opts("sleep 0.15 && echo fast-done; exit 7");
         fast.background = true;
-        let out_fast = mgr.exec_command(fast).await.unwrap();
+        let out_fast = mgr.exec_command(fast, Some(&recorder)).await.unwrap();
         assert!(out_fast.contains("Process running with session ID "));
         let sid_fast: i64 = out_fast
             .lines()
@@ -1003,7 +1148,7 @@ mod tests {
 
         let mut slow = shell_opts("sleep 30");
         slow.background = true;
-        let out_slow = mgr.exec_command(slow).await.unwrap();
+        let out_slow = mgr.exec_command(slow, None).await.unwrap();
         let sid_slow: i64 = out_slow
             .lines()
             .find_map(|l| l.strip_prefix("Process running with session ID "))
@@ -1014,17 +1159,31 @@ mod tests {
 
         // wait_mode = Any returns as soon as fast completes while slow stays running.
         let any_out = mgr
-            .wait_command(&[sid_fast, sid_slow], WaitMode::Any, None)
+            .wait_command(&[sid_fast, sid_slow], Some(&recorder), WaitMode::Any, None)
             .await
             .unwrap();
         assert!(any_out.contains("fast-done"), "any_out={any_out}");
-        assert!(any_out.contains("Process exited with code 0"), "any_out={any_out}");
+        let items = recorder.recorder.build_items(tmp.path(), None);
+        assert_eq!(items.len(), 1);
+        let command = serde_json::to_value(&items[0]).unwrap();
+        assert_eq!(command["exitCode"], 7);
+        assert_eq!(command["status"], "failed");
+        assert!(
+            command["aggregatedOutput"]
+                .as_str()
+                .unwrap()
+                .contains("fast-done")
+        );
+        assert!(
+            any_out.contains("Process exited with code 7"),
+            "any_out={any_out}"
+        );
         assert!(any_out.contains(&format!("Process running with session ID {sid_slow}")));
 
         // Empty chars without terminate must be rejected in favor of wait_command
         // while keeping the running session intact.
         let poll_err = mgr
-            .write_stdin(sid_slow, "", Some(100), None, false)
+            .write_stdin(sid_slow, None, "", Some(100), None, false)
             .await
             .unwrap_err();
         assert!(
@@ -1035,10 +1194,13 @@ mod tests {
 
         // Terminate the still-running slow session cleanly via write_stdin(terminate=true).
         let term_out = mgr
-            .write_stdin(sid_slow, "", None, None, true)
+            .write_stdin(sid_slow, None, "", None, None, true)
             .await
             .unwrap();
-        assert!(term_out.contains("Process terminated"), "term_out={term_out}");
+        assert!(
+            term_out.contains("Process terminated"),
+            "term_out={term_out}"
+        );
         assert_eq!(mgr.active_session_count().await, 0);
     }
 
@@ -1050,7 +1212,7 @@ mod tests {
         let mut opts = shell_opts("sleep 10");
         opts.timeout_ms = Some(150);
         opts.yield_time_ms = Some(2000);
-        let out = mgr.exec_command(opts).await.unwrap();
+        let out = mgr.exec_command(opts, None).await.unwrap();
         assert!(out.contains("Process exited with code "), "out={out}");
     }
 
@@ -1060,7 +1222,7 @@ mod tests {
         let mgr = ProcessManager::new(tmp.path().to_path_buf(), "/bin/bash".to_owned());
         let mut opts = shell_opts(r#"python3 -c 'print("x" * 5000)'"#);
         opts.max_output_tokens = Some(100);
-        let out = mgr.exec_command(opts).await.unwrap();
+        let out = mgr.exec_command(opts, None).await.unwrap();
         assert!(out.contains("log_path="), "out={out}");
         assert!(out.contains("total_lines="), "out={out}");
     }

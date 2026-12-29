@@ -14,6 +14,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"
+codex-shell-command.workspace = true
 codex-utils-pty.workspace = true
 mekugi-transport = { path = "../mekugi-transport" }
 serde = { version = "1", features = ["derive"] }

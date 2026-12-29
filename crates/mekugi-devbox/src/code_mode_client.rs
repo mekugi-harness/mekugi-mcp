@@ -1,6 +1,7 @@
 use crate::apply_patch::apply_patch_detailed;
+use crate::local_state::PendingCellReceipt;
 use crate::pty_manager::{ExecCommandMode, ExecCommandOptions, ProcessManager, WaitMode};
-use codex_code_mode::receipts::{ReceiptRecorder, record_fs_op, snapshot_before_fs_op};
+use codex_code_mode::receipts::{record_fs_op, snapshot_before_fs_op};
 use codex_code_mode::{CodeModeNestedToolCall, GrpcCodeModeSessionProvider, execute_fs_op};
 use mekugi_transport::box_client::ExecOutcome;
 pub use mekugi_transport::cells::MAX_CELL_YIELD_TIME_MS;
@@ -180,36 +181,16 @@ impl CodeModeHostClient {
     pub async fn is_host_running(&self) -> bool {
         self.supervisor.is_running().await
     }
-    pub async fn execute(
-        &self,
-        code: &str,
-        yield_time_ms: Option<u32>,
-        max_output_tokens: Option<u32>,
-        workdir_override: Option<PathBuf>,
-        recorder: Option<Arc<ReceiptRecorder>>,
-    ) -> Result<ExecOutcome, String> {
-        self.execute_with_extra_tools(
-            code,
-            yield_time_ms,
-            max_output_tokens,
-            Vec::new(),
-            None,
-            workdir_override,
-            recorder,
-        )
-        .await
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_with_extra_tools(
         &self,
-        code: &str,
+        code: codex_code_mode::ParsedExecSource,
         yield_time_ms: Option<u32>,
         max_output_tokens: Option<u32>,
         extra_tools: Vec<String>,
         delegated_handler: Option<DelegatedToolHandler>,
-        workdir_override: Option<PathBuf>,
-        recorder: Option<Arc<ReceiptRecorder>>,
+        workdir: PathBuf,
+        receipt: Option<PendingCellReceipt>,
     ) -> Result<ExecOutcome, String> {
         let mut enabled = mekugi_transport::mekugi_contract::devbox_nested_tool_definitions();
         for name in extra_tools {
@@ -224,9 +205,9 @@ impl CodeModeHostClient {
         }
         let tools = DevboxTools {
             pm: self.process_manager.clone(),
-            workdir: workdir_override.unwrap_or_else(|| self.workdir.clone()),
+            workdir,
             delegated_handler,
-            recorder,
+            receipt,
         };
         self.cells()
             .await?
@@ -265,25 +246,7 @@ struct DevboxTools {
     pm: Arc<ProcessManager>,
     workdir: PathBuf,
     delegated_handler: Option<DelegatedToolHandler>,
-    recorder: Option<Arc<ReceiptRecorder>>,
-}
-
-fn format_argv_command(program: &str, args: &[String]) -> String {
-    std::iter::once(program)
-        .chain(args.iter().map(String::as_str))
-        .map(|arg| {
-            if arg.is_empty()
-                || arg
-                    .bytes()
-                    .any(|b| !(b.is_ascii_alphanumeric() || b"-_./:=@,+".contains(&b)))
-            {
-                format!("'{}'", arg.replace('\'', "'\\''"))
-            } else {
-                arg.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    receipt: Option<PendingCellReceipt>,
 }
 
 #[async_trait::async_trait]
@@ -295,7 +258,7 @@ impl BoxTools for DevboxTools {
         if call.tool_name.namespace.as_deref() == Some("__mekugi_fs")
             && call.tool_name.name == "call"
         {
-            let has_rec = self.recorder.is_some();
+            let has_rec = self.receipt.is_some();
             let (args, res, before) = tokio::task::spawn_blocking(move || {
                 let before = has_rec
                     .then(|| snapshot_before_fs_op(&args, &workdir))
@@ -306,8 +269,8 @@ impl BoxTools for DevboxTools {
             .await
             .map_err(|e| e.to_string())?;
             let res = res?;
-            if let Some(rec) = &self.recorder {
-                record_fs_op(rec, &args, &res, before);
+            if let Some(rec) = &self.receipt {
+                record_fs_op(&rec.recorder, &args, &res, before);
             }
             return Ok(res);
         }
@@ -317,28 +280,7 @@ impl BoxTools for DevboxTools {
                 if options.workdir.is_none() {
                     options.workdir = Some(workdir.to_string_lossy().into_owned());
                 }
-                let rec_meta = self.recorder.as_ref().map(|_| {
-                    let cmd = match &options.mode {
-                        ExecCommandMode::Shell { cmd, .. } => cmd.clone(),
-                        ExecCommandMode::Argv { program, args } => {
-                            format_argv_command(program, args)
-                        }
-                    };
-                    (cmd, options.workdir.clone())
-                });
-                pm.exec_command_detailed(options).await.map(|res| {
-                    if let (Some(rec), Some((cmd_for_rec, workdir_for_rec))) =
-                        (&self.recorder, rec_meta)
-                    {
-                        rec.record_run(
-                            cmd_for_rec,
-                            workdir_for_rec,
-                            res.exit_code,
-                            Some(res.output.as_str()),
-                        );
-                    }
-                    res.formatted
-                })
+                pm.exec_command(options, self.receipt.as_ref()).await
             }
             "wait_command" => {
                 let ids = args["session_ids"]
@@ -358,6 +300,7 @@ impl BoxTools for DevboxTools {
                 };
                 pm.wait_command(
                     &session_ids,
+                    self.receipt.as_ref(),
                     wait_mode,
                     args["max_output_tokens"].as_u64().map(|v| v as usize),
                 )
@@ -369,6 +312,7 @@ impl BoxTools for DevboxTools {
                     .ok_or("write_stdin requires 'session_id'")?;
                 pm.write_stdin(
                     sid,
+                    self.receipt.as_ref(),
                     args.get("chars").and_then(|v| v.as_str()).unwrap_or(""),
                     None,
                     args.get("max_output_tokens")
@@ -390,7 +334,7 @@ impl BoxTools for DevboxTools {
                         .to_owned()
                 };
                 let max_receipt_bytes = self
-                    .recorder
+                    .receipt
                     .as_ref()
                     .map(|_| codex_code_mode::receipts::MAX_RECEIPT_FILE_BYTES);
                 match tokio::task::spawn_blocking(move || {
@@ -399,9 +343,9 @@ impl BoxTools for DevboxTools {
                 .await
                 {
                     Ok(Ok((out, changes))) => {
-                        if let Some(rec) = &self.recorder {
+                        if let Some(rec) = &self.receipt {
                             for ch in changes {
-                                rec.record_file_change(
+                                rec.recorder.record_file_change(
                                     ch.path,
                                     ch.before.as_deref(),
                                     ch.after.as_deref(),

@@ -386,6 +386,20 @@ pub fn apply_patch_detailed(
     let mut summary = Vec::new();
     let mut changes = Vec::new();
 
+    // Presence means the path exists. If a snapshot exceeds the budget,
+    // omit the whole diff, never turn an update into a deletion or addition.
+    let mut record = |rel: &str, before: Option<&str>, after: Option<&str>, move_path: Option<PathBuf>| {
+        let Some(limit) = max_receipt_bytes else { return; };
+        let keep = before.into_iter().chain(after).all(|s| s.len() as u64 <= limit);
+        let image = |s: &str| if keep { s.to_owned() } else { String::new() };
+        changes.push(AppliedFileChange {
+            path: rel.to_owned(),
+            before: before.map(image),
+            after: after.map(image),
+            move_path,
+        });
+    };
+
     for op in ops {
         match op {
             PatchOp::Add {
@@ -393,13 +407,24 @@ pub fn apply_patch_detailed(
                 target,
                 content,
             } => {
-                if let Some(max_bytes) = max_receipt_bytes {
-                    changes.push(AppliedFileChange {
-                        path: rel.clone(),
-                        before: None,
-                        after: (content.len() as u64 <= max_bytes).then(|| content.clone()),
-                        move_path: None,
-                    });
+                if let Some(limit) = max_receipt_bytes {
+                    match staged.get(&target) {
+                        Some(previous) => record(&rel, previous.as_deref(), Some(&content), None),
+                        None => match fs::symlink_metadata(&target) {
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                record(&rel, None, Some(&content), None);
+                            }
+                            meta => {
+                                let previous = meta.ok()
+                                    .filter(|m| m.is_file() && m.len() <= limit)
+                                    .and_then(|_| fs::read_to_string(&target).ok());
+                                match previous {
+                                    Some(old) => record(&rel, Some(&old), Some(&content), None),
+                                    None => record(&rel, Some(""), Some(""), None),
+                                }
+                            }
+                        },
+                    }
                 }
                 staged.insert(target, Some(content));
                 summary.push(format!("A {rel}"));
@@ -425,14 +450,7 @@ pub fn apply_patch_detailed(
                         })
                     }
                 };
-                if max_receipt_bytes.is_some() {
-                    changes.push(AppliedFileChange {
-                        path: rel.clone(),
-                        before,
-                        after: None,
-                        move_path: None,
-                    });
-                }
+                record(&rel, Some(before.as_deref().unwrap_or_default()), None, None);
                 staged.insert(target, None);
                 summary.push(format!("D {rel}"));
             }
@@ -462,19 +480,12 @@ pub fn apply_patch_detailed(
                 } else {
                     apply_hunks(&original, &hunks, &rel)?
                 };
+                record(&rel, Some(&original), Some(&updated), move_rel.as_ref().map(PathBuf::from));
                 if let (Some(mto), Some(mrel)) = (move_to, move_rel) {
                     #[cfg(unix)]
                     if let Ok(meta) = fs::metadata(&source) {
                         use std::os::unix::fs::PermissionsExt;
                         staged_modes.insert(mto.clone(), meta.permissions().mode() & 0o7777);
-                    }
-                    if let Some(max_bytes) = max_receipt_bytes {
-                        changes.push(AppliedFileChange {
-                            path: rel.clone(),
-                            before: (original.len() as u64 <= max_bytes).then_some(original),
-                            after: (updated.len() as u64 <= max_bytes).then(|| updated.clone()),
-                            move_path: Some(PathBuf::from(&mrel)),
-                        });
                     }
                     if mto != source {
                         staged.insert(source, None);
@@ -482,14 +493,6 @@ pub fn apply_patch_detailed(
                     staged.insert(mto, Some(updated));
                     summary.push(format!("M {rel} -> {mrel}"));
                 } else {
-                    if let Some(max_bytes) = max_receipt_bytes {
-                        changes.push(AppliedFileChange {
-                            path: rel.clone(),
-                            before: (original.len() as u64 <= max_bytes).then_some(original),
-                            after: (updated.len() as u64 <= max_bytes).then(|| updated.clone()),
-                            move_path: None,
-                        });
-                    }
                     staged.insert(source, Some(updated));
                     summary.push(format!("M {rel}"));
                 }
@@ -573,6 +576,22 @@ pub fn apply_patch_detailed(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn overwrite_and_oversized_update_keep_both_sides() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("demo");
+        fs::write(&file, "old\n").unwrap();
+        let (_, changes) = apply_patch_detailed(
+            "*** Begin Patch\n*** Add File: demo\n+new\n*** Update File: demo\n@@\n-new\n+oversized\n*** End Patch",
+            tmp.path(), Some(4),
+        ).unwrap();
+        assert_eq!(fs::read_to_string(file).unwrap(), "oversized\n");
+        assert_eq!(changes[0].before.as_deref(), Some("old\n"));
+        assert_eq!(changes[0].after.as_deref(), Some("new\n"));
+        assert_eq!(changes[1].before.as_deref(), Some(""));
+        assert_eq!(changes[1].after.as_deref(), Some(""));
+    }
 
     #[test]
     fn test_add_update_move_delete_and_crlf() {

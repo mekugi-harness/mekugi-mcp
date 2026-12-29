@@ -188,7 +188,7 @@ impl SbxSandboxSession {
             .await?
             .exec(
                 box_name,
-                &prepared,
+                codex_code_mode::parse_exec_source(&prepared)?,
                 Some(yield_time_ms),
                 Some(max_output_tokens),
                 crate::mekugi_contract::sandbox_nested_tool_definitions(),

@@ -4,15 +4,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::Serialize;
-use serde_json::{Value, json};
+#[cfg(test)]
+use serde_json::Value;
+use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::Mutex;
 use tracing::warn;
 
-use crate::code_mode_client::CodeModeHostClient;
+use crate::{AppState, HttpWaitReq};
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveCellMeta {
     pub cell_id: String,
@@ -20,6 +22,8 @@ pub struct ActiveCellMeta {
     pub workdir: String,
     pub started_ms: i64,
     pub stoppable: bool,
+    #[serde(skip)]
+    pub receipt: Arc<Mutex<Option<PendingCellReceipt>>>,
 }
 
 pub fn mekugi_state_dir() -> Option<PathBuf> {
@@ -43,32 +47,23 @@ pub fn now_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
 /// Pure-Rust SHA-256 returning lowercase hex (matches hashlib.sha256 in mekugi-mcp).
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
     ];
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
 
     let bit_len = (data.len() as u64).wrapping_mul(8);
@@ -138,26 +133,19 @@ pub fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-/// Saves raw figure JSON specs to $XDG_STATE_HOME/mekugi/acp-figures/fig_<sha256[:16]>.json
-/// and returns the canonical "Figure saved..." lines matching mekugi-mcp.
-pub fn store_local_figures(figures: &[String]) -> String {
-    store_local_figures_and_record(figures, None)
-}
-
-pub fn store_local_figures_and_record(
-    figures: &[String],
+fn store_local_figures(
+    figures: Vec<String>,
     recorder: Option<&codex_code_mode::receipts::ReceiptRecorder>,
-) -> String {
+) {
     if figures.is_empty() {
-        return String::new();
+        return;
     }
     let Some(state_dir) = mekugi_state_dir() else {
-        return String::new();
+        return;
     };
     let fig_dir = state_dir.join("acp-figures");
     let _ = std::fs::create_dir_all(&fig_dir);
 
-    let mut lines = Vec::new();
     for raw in figures {
         if raw.trim().is_empty() {
             continue;
@@ -167,61 +155,66 @@ pub fn store_local_figures_and_record(
         let target = fig_dir.join(format!("{figure_id}.json"));
         if !target.exists() {
             let tmp = fig_dir.join(format!(".{figure_id}.{}.tmp", std::process::id()));
-            if std::fs::write(&tmp, raw).is_ok() {
+            if std::fs::write(&tmp, &raw).is_ok() {
                 let _ = std::fs::rename(&tmp, &target);
             }
         }
-        let title = serde_json::from_str::<Value>(raw)
-            .ok()
-            .and_then(|v| v.get("title").and_then(|t| t.as_str()).map(|s| s.trim().to_owned()))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Figure".to_owned());
-        lines.push(format!(
-            "Figure saved. Embed it in your reply on its own line as [Figure: {title}](mekugi:figure/{figure_id})."
-        ));
         if let Some(rec) = recorder {
-            rec.record_figure(figure_id, raw.clone());
+            rec.record_figure(figure_id, raw);
         }
     }
-    lines.join("\n")
 }
 
-const MAX_HISTORY_OUTPUT_BYTES: usize = 16_384;
-
+#[derive(Clone)]
 pub struct PendingCellReceipt {
     pub started_ms: i64,
-    pub code: String,
-    pub workdir: std::path::PathBuf,
+    pub ticket: uuid::Uuid,
+    pub workdir: PathBuf,
     pub recorder: Arc<codex_code_mode::receipts::ReceiptRecorder>,
-    pub output: String,
 }
 
-impl PendingCellReceipt {
-    pub fn append_chunk(&mut self, text: &str, figures: &[String]) {
-        let fig_lines = store_local_figures_and_record(figures, Some(self.recorder.as_ref()));
-        for chunk in [text, fig_lines.as_str()] {
-            if chunk.is_empty() || self.output.len() >= MAX_HISTORY_OUTPUT_BYTES {
-                continue;
-            }
-            if !self.output.is_empty() && !self.output.ends_with('\n') {
-                self.output.push('\n');
-            }
-            let remaining = MAX_HISTORY_OUTPUT_BYTES.saturating_sub(self.output.len());
-            self.output.push_str(&truncate_utf8(chunk, remaining));
+/// Store figure references independently of transcript delivery. A yielded
+/// cell keeps its recorder until wait or local termination completes it.
+#[tracing::instrument(skip_all)]
+pub async fn finish_chunk(
+    pending: &mut Option<PendingCellReceipt>,
+    figures: Vec<String>,
+    running: bool,
+    error: Option<String>,
+) {
+    if !figures.is_empty() {
+        let recorder = pending.as_ref().map(|p| p.recorder.clone());
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            store_local_figures(figures, recorder.as_deref());
+        })
+        .await
+        {
+            warn!("could not save Devbox figures: {err}");
         }
     }
-
-    pub fn finalize(self, finished_ms: i64, error_text: &str) {
-        record_exec_history(
-            self.started_ms,
-            finished_ms,
-            &self.code,
-            &self.output,
-            error_text,
-            &[],
-            self.recorder.as_ref(),
-            &self.workdir,
-        );
+    if running {
+        return;
+    }
+    let Some(pending) = pending.take() else {
+        return;
+    };
+    let ticket = pending.ticket;
+    let receipt =
+        tokio::task::spawn_blocking(move || codex_code_mode::receipt_delivery::TurnReceipt {
+            started_at_ms: pending.started_ms,
+            completed_at_ms: now_unix_ms(),
+            items: pending
+                .recorder
+                .build_turn_items(&pending.workdir, error.as_deref()),
+        })
+        .await;
+    match receipt {
+        Ok(receipt) => {
+            if let Err(err) = receipt.deliver(ticket).await {
+                warn!("could not deliver Devbox turn receipt: {err}");
+            }
+        }
+        Err(err) => warn!("could not build Devbox turn receipt: {err}"),
     }
 }
 
@@ -297,126 +290,45 @@ async fn record_turn(
     file.sync_data().await.map_err(failure)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn record_exec_history(
-    started_ms: i64,
-    finished_ms: i64,
-    code: &str,
-    output: &str,
-    error_text: &str,
-    figures: &[String],
-    recorder: &codex_code_mode::receipts::ReceiptRecorder,
-    cell_workdir: &std::path::Path,
-) {
-    let figure_lines = store_local_figures_and_record(figures, Some(recorder));
-    let combined_output = if figure_lines.is_empty() {
-        output.to_owned()
-    } else if output.trim().is_empty() {
-        figure_lines
-    } else {
-        format!("{}\n{}", output.trim_end(), figure_lines)
-    };
-    let Some(state_dir) = mekugi_state_dir() else {
-        return;
-    };
-    let path = state_dir.join("devbox-exec-history.jsonl");
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let code = mekugi_transport::sbx::preamble::strip_sbx_preamble(code);
-    let code = code.as_ref();
-    if let Ok(meta) = std::fs::metadata(&path)
-        && meta.len() > 1_048_576
-        && let Ok(existing) = std::fs::read_to_string(&path)
-    {
-        let lines: Vec<&str> = existing.lines().collect();
-        let keep_from = lines.len().saturating_sub(250);
-        let trimmed = lines[keep_from..].join("\n") + "\n";
-        let _ = std::fs::write(&path, trimmed);
-    }
-    let items = recorder.build_items(
-        cell_workdir,
-        (!error_text.is_empty()).then_some(error_text),
-    );
-    let mut obj = serde_json::Map::new();
-    obj.insert("startedMs".into(), json!(started_ms));
-    obj.insert("finishedMs".into(), json!(finished_ms));
-    obj.insert("code".into(), json!(truncate_utf8(code, 32_768)));
-    obj.insert("output".into(), json!(truncate_utf8(&combined_output, 16_384)));
-    obj.insert("errorText".into(), json!(truncate_utf8(error_text, 4_096)));
-    if !items.is_empty() {
-        obj.insert("items".into(), json!(items));
-    }
-    let line = Value::Object(obj);
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        use std::io::Write;
-        let _ = writeln!(file, "{line}");
+#[derive(Default)]
+pub struct ActiveCells {
+    pub entries: std::sync::Mutex<HashMap<String, ActiveCellMeta>>,
+    snapshot_writer: Mutex<()>,
+}
+
+/// An exec future can be cancelled by the transport at any await. Only
+/// the temporary key belongs to this guard, never the yielded cell ID.
+pub struct InFlight {
+    pub cells: Arc<ActiveCells>,
+    pub key: String,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if self
+            .cells
+            .entries
+            .lock()
+            .unwrap()
+            .remove(&self.key)
+            .is_some()
+        {
+            let cells = self.cells.clone();
+            tokio::spawn(async move { write_active_cells_snapshot(&cells).await });
+        }
     }
 }
 
-pub fn extract_command_summary(code: &str) -> String {
-    let stripped = if let Some(idx) = code.find("});\n") {
-        if code.trim_start().starts_with("const sbx = Object.freeze(") {
-            &code[idx + 4..]
-        } else {
-            code
-        }
-    } else {
-        code
-    };
-    if let Some(pos) = stripped.find("cmd:") {
-        let rest = stripped[pos + 4..].trim_start();
-        if let Some(quote) = rest.chars().next().filter(|&c| c == '"' || c == '\'' || c == '\x60') {
-            let inner = &rest[1..];
-            let mut out = String::new();
-            let mut esc = false;
-            for ch in inner.chars() {
-                if esc {
-                    out.push(ch);
-                    esc = false;
-                    continue;
-                }
-                if ch == '\\' {
-                    esc = true;
-                    continue;
-                }
-                if ch == quote {
-                    break;
-                }
-                out.push(ch);
-                if out.len() >= 120 {
-                    break;
-                }
-            }
-            let trimmed = out.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_owned();
-            }
-        }
-    }
-    let first_line = stripped
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with("//"))
-        .unwrap_or("devbox exec");
-    truncate_utf8(first_line, 120).to_owned()
-}
-
-pub async fn write_active_cells_snapshot(cells: &Arc<Mutex<HashMap<String, ActiveCellMeta>>>) {
+pub async fn write_active_cells_snapshot(cells: &ActiveCells) {
     let Some(state_dir) = mekugi_state_dir() else {
         return;
     };
-    let _ = std::fs::create_dir_all(&state_dir);
-    let snapshot: Vec<ActiveCellMeta> = {
-        let guard = cells.lock().await;
-        let mut items: Vec<_> = guard.values().cloned().collect();
-        items.sort_by_key(|c| c.started_ms);
-        items
-    };
+    let _ = tokio::fs::create_dir_all(&state_dir).await;
+    // Serialize snapshots through the registry so an older writer cannot
+    // overwrite a completed cell's removal.
+    let _writer = cells.snapshot_writer.lock().await;
+    let mut snapshot: Vec<_> = cells.entries.lock().unwrap().values().cloned().collect();
+    snapshot.sort_by_key(|c| c.started_ms);
     let payload = json!({
         "updatedMs": now_unix_ms(),
         "cells": snapshot,
@@ -424,17 +336,13 @@ pub async fn write_active_cells_snapshot(cells: &Arc<Mutex<HashMap<String, Activ
     let target = state_dir.join("devbox-active-cells.json");
     let tmp = state_dir.join(format!(".devbox-active-cells.{}.tmp", std::process::id()));
     if let Ok(text) = serde_json::to_string(&payload)
-        && std::fs::write(&tmp, text).is_ok()
+        && tokio::fs::write(&tmp, text).await.is_ok()
     {
-        let _ = std::fs::rename(&tmp, &target);
+        let _ = tokio::fs::rename(&tmp, &target).await;
     }
 }
 
-pub fn spawn_local_control_socket(
-    client: Arc<CodeModeHostClient>,
-    cells: Arc<Mutex<HashMap<String, ActiveCellMeta>>>,
-    pending_receipts: Arc<Mutex<HashMap<String, PendingCellReceipt>>>,
-) -> Option<tokio::task::JoinHandle<()>> {
+pub fn spawn_local_control_socket(state: Arc<AppState>) -> Option<tokio::task::JoinHandle<()>> {
     let state_dir = mekugi_state_dir()?;
     let _ = std::fs::create_dir_all(&state_dir);
     let sock_path = state_dir.join("devbox-control.sock");
@@ -442,7 +350,10 @@ pub fn spawn_local_control_socket(
     let listener = match UnixListener::bind(&sock_path) {
         Ok(l) => l,
         Err(e) => {
-            warn!("Failed to bind local devbox control socket {}: {e}", sock_path.display());
+            warn!(
+                "Failed to bind local devbox control socket {}: {e}",
+                sock_path.display()
+            );
             return None;
         }
     };
@@ -452,9 +363,7 @@ pub fn spawn_local_control_socket(
             let Ok((stream, _)) = listener.accept().await else {
                 break;
             };
-            let client = client.clone();
-            let cells = cells.clone();
-            let pending_receipts = pending_receipts.clone();
+            let state = state.clone();
             tokio::spawn(async move {
                 let (reader, mut writer) = stream.into_split();
                 let mut line = String::new();
@@ -467,39 +376,19 @@ pub fn spawn_local_control_socket(
                     let _ = writer.write_all(b"ERR empty cell_id\n").await;
                     return;
                 }
-                match client.wait(cell_id, Some(0), None, true).await {
-                    Ok(outcome) => {
-                        cells.lock().await.remove(cell_id);
-                        write_active_cells_snapshot(&cells).await;
-                        let pending = pending_receipts.lock().await.remove(cell_id);
-                        if let Some(mut pending) = pending {
-                            let finished_ms = now_unix_ms();
-                            let error_text = outcome.error_text.unwrap_or_default();
-                            let text = outcome.text;
-                            let figures = outcome.figures;
-                            let _ = tokio::task::spawn_blocking(move || {
-                                pending.append_chunk(&text, &figures);
-                                pending.finalize(finished_ms, &error_text);
-                            })
-                            .await;
-                        }
-                        let _ = writer.write_all(b"OK\n").await;
-                    }
-                    Err(e) => {
-                        cells.lock().await.remove(cell_id);
-                        write_active_cells_snapshot(&cells).await;
-                        let pending = pending_receipts.lock().await.remove(cell_id);
-                        if let Some(pending) = pending {
-                            let finished_ms = now_unix_ms();
-                            let err_str = e.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                pending.finalize(finished_ms, &err_str);
-                            })
-                            .await;
-                        }
-                        let _ = writer.write_all(format!("ERR {e}\n").as_bytes()).await;
-                    }
-                }
+                let result = state
+                    .wait_cell(HttpWaitReq {
+                        cell_id: cell_id.to_owned(),
+                        yield_time_ms: Some(0),
+                        max_output_tokens: None,
+                        terminate: true,
+                    })
+                    .await;
+                let reply = match result {
+                    Ok(_) => "OK\n".to_owned(),
+                    Err(e) => format!("ERR {}\n", e.message()),
+                };
+                let _ = writer.write_all(reply.as_bytes()).await;
             });
         }
     }))
@@ -517,10 +406,43 @@ mod tests {
         );
     }
 
-    #[test]
-    fn extracts_command_from_sbx_wrapped_code() {
-        let code = "const sbx = Object.freeze({\n  list: () => 1,\n});\ntext(await tools.exec_command({ cmd: \"sleep infinity\" }));";
-        assert_eq!(extract_command_summary(code), "sleep infinity");
+    #[tokio::test]
+    async fn yielded_cell_delivers_one_native_receipt_on_completion() {
+        use codex_code_mode::receipt_delivery::ReceiptInbox;
+        use tokio::io::AsyncWriteExt;
+
+        let inbox = ReceiptInbox::bind().await.unwrap();
+        let pending = PendingCellReceipt {
+            started_ms: now_unix_ms(),
+            ticket: inbox.ticket(),
+            workdir: std::env::temp_dir(),
+            recorder: Arc::default(),
+        };
+        pending
+            .recorder
+            .record_run("rg needle src".into(), None, Some(1), None);
+        let mut pending = Some(pending);
+        finish_chunk(&mut pending, vec![], true, None).await;
+        pending.as_ref().unwrap().recorder.record_file_change(
+            "demo".into(),
+            None,
+            Some("new"),
+            None,
+        );
+
+        let receive = async {
+            let (receipt, mut ack) = inbox.receive().await.unwrap();
+            ack.write_u8(1).await.unwrap();
+            receipt
+        };
+        let ((), receipt) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(finish_chunk(&mut pending, vec![], false, None), receive)
+        })
+        .await
+        .unwrap();
+        assert!(pending.is_none());
+        assert_eq!(receipt.items.len(), 2);
+        assert_ne!(receipt.items[0].id(), receipt.items[1].id());
     }
 
     #[test]
@@ -538,7 +460,12 @@ mod tests {
 
         let rec = ReceiptRecorder::new();
         let script = "mcat ~/.agents/memories/mekugi.md 1:120 2>/dev/null || true\necho \"---ROLLOUT MATCH---\"\npython3 - << 'EOF'\nprint(\"ok\")\nEOF";
-        rec.record_run(script.to_string(), Some(dir.to_string_lossy().into_owned()), Some(0), Some("ok"));
+        rec.record_run(
+            script.to_string(),
+            Some(dir.to_string_lossy().into_owned()),
+            Some(0),
+            Some("ok"),
+        );
 
         let fs_args = json!({
             "op": "writeFile",
@@ -575,7 +502,9 @@ mod tests {
             .and_then(Value::as_array)
             .expect("expected display.segments");
         assert!(
-            segments.iter().any(|s| s.as_str().is_some_and(|t| t.contains("python3"))),
+            segments
+                .iter()
+                .any(|s| s.as_str().is_some_and(|t| t.contains("python3"))),
             "expected python3 heredoc step to be preserved, got: {display:?}"
         );
 
@@ -589,7 +518,10 @@ mod tests {
             .expect("expected changes array");
         assert_eq!(changes.len(), 1);
         let diff = changes[0].get("diff").and_then(Value::as_str).unwrap_or("");
-        assert!(diff.contains("-    let x = 1;") && diff.contains("+    let x = 2;"), "unexpected diff: {diff}");
+        assert!(
+            diff.contains("-    let x = 1;") && diff.contains("+    let x = 2;"),
+            "unexpected diff: {diff}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

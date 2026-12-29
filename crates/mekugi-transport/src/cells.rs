@@ -156,13 +156,12 @@ impl Cells {
     pub async fn exec(
         &self,
         box_name: &str,
-        code: &str,
+        parsed: cm::ParsedExecSource,
         yield_ms: Option<u32>,
         tokens: Option<u32>,
         mut enabled_tools: Vec<ToolDefinition>,
         tools: Box<dyn BoxTools>,
     ) -> Result<ExecOutcome, String> {
-        let parsed = cm::parse_exec_source(code)?;
         enabled_tools.extend(crate::mekugi_contract::async_user_tool_definitions());
         let request = cm::ExecuteRequest {
             tool_call_id: format!("call-{}", Uuid::new_v4().simple()),
