@@ -359,6 +359,8 @@ async def test_gemini_wakeup_receipt() -> None:
     args = {"after": "15m", "reason": "Check CI", "ticket": ticket}
     async with Client(mcp) as client:
         with pytest.raises(ToolError, match="ticket"):
+            await client.call_tool("schedule_wakeup", {"after": "15m", "reason": "Check CI"})
+        with pytest.raises(ToolError, match="ticket"):
             await client.call_tool("schedule_wakeup", {**args, "ticket": "../bad"})
         transport.record_wakeup.assert_not_awaited()
         result = await client.call_tool("schedule_wakeup", args)
@@ -374,24 +376,36 @@ async def test_gemini_wakeup_receipt() -> None:
 @pytest.mark.asyncio
 async def test_schedule_wakeup_and_switch_project_tools() -> None:
     from datetime import UTC, datetime, timedelta
+    from unittest.mock import AsyncMock
 
     from fastmcp.exceptions import ToolError
 
-    mcp = create_mcp_server(devbox_url="grpc://127.0.0.1:50052", use_env_auth=False)
+    transport = AsyncMock()
+    transport.sbx_enabled = False
+    ticket = "a" * 24 + ":" + "b" * 32
+    mcp = create_mcp_server(cluster_transport=transport, use_env_auth=False)
     async with Client(mcp) as client:
+        with pytest.raises(ToolError, match="ticket"):
+            await client.call_tool(
+                "schedule_wakeup",
+                {"after": "5m", "reason": "Check CI status"},
+            )
+        transport.record_wakeup.assert_not_awaited()
+
         res1 = await client.call_tool(
             "schedule_wakeup",
-            {"after": "5m", "reason": "Check CI status"},
+            {"after": "5m", "reason": "Check CI status", "ticket": ticket},
         )
         p1 = json.loads(res1.content[0].text)
-        assert p1["id"] == "w1"
+        assert p1["id"].startswith("w")
         due1 = datetime.fromisoformat(p1["at"].replace("Z", "+00:00"))
         assert due1 > datetime.now(UTC) + timedelta(minutes=4)
 
         future = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
-        res2 = await client.call_tool("schedule_wakeup", {"at": future})
+        res2 = await client.call_tool("schedule_wakeup", {"at": future, "ticket": ticket})
         p2 = json.loads(res2.content[0].text)
-        assert p2["id"] == "w2"
+        assert p2["id"].startswith("w")
+        assert p2["id"] != p1["id"]
 
         for bad in (
             {},

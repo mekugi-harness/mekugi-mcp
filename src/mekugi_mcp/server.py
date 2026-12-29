@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import itertools
 import json
 import logging
 import os
@@ -588,7 +587,6 @@ def create_mcp_server(
         }
         return json.dumps(payload, indent=2)
 
-    wakeup_counter = itertools.count(1)
     switched_workdirs: dict[tuple[str, str], str] = {}
 
     @mcp.tool(
@@ -612,7 +610,7 @@ def create_mcp_server(
         ] = None,
         ticket: Annotated[
             str | None,
-            Field(description="Copy this turn's Mekugi wake-up ticket verbatim when supplied."),
+            Field(description="Required Mekugi turn wake-up ticket; copy verbatim from the current turn context."),
         ] = None,
     ) -> str:
         enforce_allowed_email(
@@ -626,13 +624,14 @@ def create_mcp_server(
             reason=reason,
         )
         reason = validated_reason
-        if ticket is not None:
-            if not _TURN_TICKET.fullmatch(ticket):
-                raise ValueError("invalid Mekugi wake-up ticket")
-            wid = f"w{uuid.uuid4().hex}"
-            await transport.record_wakeup(ticket, wid, iso, reason or "")
-        else:
-            wid = f"w{next(wakeup_counter)}"
+        if not ticket:
+            raise ToolError(
+                "schedule_wakeup requires a Mekugi turn wake-up ticket; no wake-up was scheduled"
+            )
+        if not _TURN_TICKET.fullmatch(ticket):
+            raise ToolError("invalid Mekugi wake-up ticket")
+        wid = f"w{uuid.uuid4().hex}"
+        await transport.record_wakeup(ticket, wid, iso, reason or "")
         return json.dumps({"id": wid, "at": iso})
 
     @mcp.tool(
