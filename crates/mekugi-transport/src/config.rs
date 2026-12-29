@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const DEFAULT_BOX_NAME: &str = "default";
-pub const DEFAULT_MAX_YIELD_TIME_MS: u32 = 45_000;
+pub const DEFAULT_MAX_YIELD_TIME_MS: u32 = 25_000;
 pub const HARD_MAX_YIELD_TIME_MS: u32 = 300_000;
 pub const DEFAULT_GRPC_POOL_SIZE: usize = 1;
 pub const DEFAULT_HTTP_POOL_SIZE: usize = 16;

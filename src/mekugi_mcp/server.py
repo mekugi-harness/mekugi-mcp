@@ -442,7 +442,7 @@ def create_mcp_server(
         yield_time_ms: Annotated[
             int,
             Field(
-                description="Wait time in ms before yielding a running cell_id (default 10000, max 45000).",
+                description=f"Wait time in ms before yielding a running cell_id (default {DEFAULT_CELL_YIELD_TIME_MS}, max {MAX_CELL_YIELD_TIME_MS}).",
                 ge=0,
                 le=MAX_CELL_YIELD_TIME_MS,
             ),
@@ -528,7 +528,7 @@ def create_mcp_server(
         yield_time_ms: Annotated[
             int,
             Field(
-                description="Wait time in ms before yielding more output (default 10000, max 45000).",
+                description=f"Wait time in ms before yielding more output (default {DEFAULT_CELL_YIELD_TIME_MS}, max {MAX_CELL_YIELD_TIME_MS}).",
                 ge=0,
                 le=MAX_CELL_YIELD_TIME_MS,
             ),

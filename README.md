@@ -22,7 +22,7 @@ Gemini Web ──HTTPS──▶ cloudflared ──HTTP──▶ mcp (FastMCP :80
 - **Zero-contention keep-alive transport**: Each configured devbox owns an isolated Rust `tonic` HTTP/2 channel (or `pool_size` round-robin channels) with L7 HTTP/2 keep-alive pings (`20s` interval / `5s` timeout, `keep_alive_while_idle=true`), adaptive flow control, and `TCP_NODELAY`. Concurrent `exec`, `wait`, and `list_boxes` calls multiplex on independent HTTP/2 streams so one slow command never blocks others.
 - **Stateless cell routing**: Yielded `cell_id`s are namespaced as `<box>:<raw_cell_id>` by the Rust transport, so `wait` automatically routes to the right machine even across MCP container restarts.
 - **Tools**: Annotated with `readOnlyHint=True` by default (`NO_CONFIRMATION_GATE=true`) so Gemini Web does not prompt for approval on every call.
-- `yield_time_ms` is capped at `45000` ms to stay within Gemini Web's ~60s tool timeout; longer scripts yield a `cell_id` for `wait`.
+- `yield_time_ms` is capped at `25000` ms to stay below Gemini Web's tool HTTP deadline; longer scripts yield a `cell_id` for `wait`.
 
 ## Setup
 

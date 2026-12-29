@@ -337,7 +337,8 @@ async fn run_sandbox_exec_command(
             .map_err(|e| e.to_string())?;
     }
 
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(yield_ms.min(45_000));
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_millis(yield_ms.min(u64::from(MAX_CELL_YIELD_TIME_MS)));
     let mut accumulated = String::new();
     let mut resume_from: Option<String> = None;
     loop {

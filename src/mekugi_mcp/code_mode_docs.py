@@ -7,7 +7,7 @@ from typing import Any
 from mekugi_mcp._transport import canonical_mcp_tool_specs
 
 DEFAULT_CELL_YIELD_TIME_MS = 10_000
-MAX_CELL_YIELD_TIME_MS = 45_000
+MAX_CELL_YIELD_TIME_MS = 25_000
 
 _DEFAULT_SPECS = canonical_mcp_tool_specs(
     default_exec_yield_time_ms=DEFAULT_CELL_YIELD_TIME_MS,

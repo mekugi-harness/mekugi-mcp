@@ -23,7 +23,7 @@ use crate::sbx::preamble::SBX_TOOL_NAME;
 const EXEC_SUMMARY_LINE: &str = "Run shell commands, read/edit code and repository files, run git/tests/builds, inspect logs, debug apps, and deploy services on persistent remote Linux/macOS devboxes and Docker sandboxes via JavaScript code mode.";
 
 const MCP_BRIDGE_NOTES: &str = "MCP bridge notes:\n\
-- `yield_time_ms` is capped at 45000 ms to stay within Gemini Web's tool timeout; if still running, continue with `wait` using the returned `cell_id`.\n\
+- `yield_time_ms` is capped at 25000 ms to stay within Gemini Web's tool timeout; if still running, continue with `wait` using the returned `cell_id`.\n\
 - This MCP server returns text-only tool results: use `text(...)` for all output. `image()`, `audio()`, and `generatedImage()` are returned as truncated text placeholders rather than binary media blocks.\n\
 - Figures emitted via `figure(spec)` are saved automatically by the MCP server. To render a saved figure in Mekugi WebUI, include its returned `[Figure: <title>](mekugi:figure/<id>)` link on its own line in your reply.";
 

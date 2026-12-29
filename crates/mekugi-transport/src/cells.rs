@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::box_client::ExecOutcome;
 
-pub const MAX_CELL_YIELD_TIME_MS: u32 = 45_000;
+pub const MAX_CELL_YIELD_TIME_MS: u32 = 25_000;
 
 pub fn tool(
     name: &str,
