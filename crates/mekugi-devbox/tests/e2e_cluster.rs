@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use mekugi_transport::cluster::ClusterManager;
@@ -169,7 +168,7 @@ async fn test_rust_devbox_multi_box_cluster_e2e() {
     .validate(None)
     .unwrap();
 
-    let cluster = Arc::new(ClusterManager::new(cfg, None).unwrap());
+    let cluster = ClusterManager::new(cfg, None).unwrap();
 
     let chat = "a".repeat(24);
     let turn = "b".repeat(32);
@@ -347,11 +346,28 @@ text([raw, piped, envOut, "ERR:" + bothErr].join("\n---\n"));
     assert!(argv_out.text.contains("not both"), "argv_out={}", argv_out.text);
 
     // 5. Explicit box="beta" yield + stateless wait without passing box
+    // exec_command pauses the cell deadline, but wait_command does not.
+    // Hold the background command until the test releases it.
+    let gated = |dir: &Path, code: &str| {
+        std::fs::write(dir.join("hold"), "").unwrap();
+        format!(
+            r#"const job = await tools.exec_command({{
+    cmd: "touch started; while test -f hold; do sleep 0.02; done",
+    background: true,
+    timeout_ms: 10000,
+}});
+await tools.wait_command({{session_ids: [Number(job.match(/session ID (\d+)/)[1])]}});
+{code}"#
+        )
+    };
     let yielded = cluster
         .exec(
             Some("beta"),
-            r#"await new Promise(r => setTimeout(r, 350)); await tools.send_message_to_user_async({message:"After yield"}); text("beta-ok:" + await tools.exec_command({ cmd: "pwd" }));"#
-                .into(),
+            gated(
+                &dir_b,
+                r#"await tools.send_message_to_user_async({message:"After yield"});
+text("beta-ok:" + await tools.exec_command({ cmd: "pwd" }));"#,
+            ),
             50,
             10_000,
             None,
@@ -362,6 +378,7 @@ text([raw, piped, envOut, "ERR:" + bothErr].join("\n---\n"));
     assert!(yielded.cell_id.starts_with("beta:"));
     assert!(yielded.text.contains(&yielded.cell_id));
 
+    std::fs::remove_file(dir_b.join("hold")).unwrap();
     let waited = cluster
         .wait(&yielded.cell_id, None, 5000, 10_000, false)
         .await
@@ -374,8 +391,8 @@ text([raw, piped, envOut, "ERR:" + bothErr].join("\n---\n"));
     // Delegated calls can arrive after the initial response on ExecStream.
     let streamed = default
         .exec_with_tool_callback(
-            r#"await yield_control(); text(await tools.sbx_call({op:"list"}));"#.into(),
-            5000,
+            gated(&dir_a, r#"text(await tools.sbx_call({op:"list"}));"#),
+            50,
             1000,
             None,
             vec!["sbx_call".into()],
@@ -388,33 +405,41 @@ text([raw, piped, envOut, "ERR:" + bothErr].join("\n---\n"));
         .await
         .unwrap();
     assert_eq!(streamed.status, "yielded");
+    std::fs::remove_file(dir_a.join("hold")).unwrap();
     let done = default.wait(streamed.cell_id, 5000, 1000, false).await.unwrap();
     assert!(done.text.contains("delegated"), "{}", done.text);
 
     // 6. Concurrent slow + fast command on SAME single HTTP/2 channel (alpha) do not block
-    let c1 = cluster.clone();
-    let slow_handle = tokio::spawn(async move {
-        c1.exec(
-            Some("alpha"),
-            r#"await new Promise(r => setTimeout(r, 900)); text("slow-ok");"#.into(),
-            5000,
-            10_000,
-            None,
-        )
-        .await
-        .unwrap()
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let fast = cluster
-        .exec(Some("alpha"), r#"text("fast-ok");"#.into(), 5000, 10_000, None)
-        .await
-        .unwrap();
-    assert!(fast.text.contains("fast-ok"));
-    assert!(
-        !slow_handle.is_finished(),
-        "fast command did not finish before slow command on same HTTP/2 channel"
+    let started = dir_a.join("started");
+    std::fs::remove_file(&started).unwrap();
+    let slow = cluster.exec(
+        Some("alpha"),
+        gated(&dir_a, r#"text("slow-ok");"#),
+        5000,
+        10_000,
+        None,
     );
-    let slow = slow_handle.await.unwrap();
+    tokio::pin!(slow);
+    let fast = async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cluster
+            .exec(
+                Some("alpha"),
+                r#"text("fast-ok");"#.into(),
+                5000,
+                10_000,
+                None,
+            )
+            .await
+    };
+    tokio::select! {
+        _ = &mut slow => panic!("slow cell finished before fast cell on same HTTP/2 channel"),
+        result = fast => assert!(result.unwrap().text.contains("fast-ok")),
+    }
+    std::fs::remove_file(dir_a.join("hold")).unwrap();
+    let slow = slow.await.unwrap();
     assert!(slow.text.contains("slow-ok"));
 
     let _ = child_a.start_kill();
