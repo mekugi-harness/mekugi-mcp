@@ -303,11 +303,12 @@ async def test_nested_messages_route_through_exec_and_wait(
     transport = AsyncMock()
     transport.default_box = "dev"
     transport.sbx_enabled = False
-    ticket = "a" * 24 + ":" + "b" * 32
     item = {"type": "agentMessage", "delivery": "async", "text": "Working"}
     transport.exec.return_value = {
         "text": "Script running with cell ID dev:1",
-        "messages": [json.dumps({"ticket": ticket, "item": item})],
+        "status": "yielded",
+        "cell_id": "dev:1",
+        "messages": [json.dumps({"item": item})],
     }
     transport.wait.return_value = {
         "text": "Script completed",
@@ -315,24 +316,14 @@ async def test_nested_messages_route_through_exec_and_wait(
     }
     mcp = create_mcp_server(cluster_transport=transport, use_env_auth=False)
     async with Client(mcp) as client:
-        code = f'await tools.send_message_to_user_async({{ticket:"{ticket}",message:"Working"}});'
+        code = 'await tools.send_message_to_user_async({message:"Working"});'
         await client.call_tool("exec", {"code": code})
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=mcp.http_app()), base_url="http://test"
         ) as web:
             listed = await web.get("/processes")
             assert listed.json()["processes"][0]["processId"] == "dev:1"
-            assert ticket not in listed.text
-        transport.record_messages.assert_awaited_once()
-        saved_ticket, saved_items = transport.record_messages.await_args.args
-        assert saved_ticket == ticket
-        assert [json.loads(raw) for raw in saved_items] == [item]
         result = await client.call_tool("wait", {"cell_id": "dev:1"})
-        transport.record_messages.side_effect = RuntimeError("offline")
-        failed = await client.call_tool("exec", {"code": "yield_control()"}, raise_on_error=False)
-        assert failed.is_error
-        assert "Script running with cell ID dev:1" in failed.content[0].text
-        assert "Receipt delivery failed: offline" in failed.content[0].text
     output = result.content[0].text
     assert "Working" not in output
     async with httpx.AsyncClient(
@@ -361,20 +352,22 @@ async def test_gemini_wakeup_receipt() -> None:
     transport = AsyncMock()
     transport.sbx_enabled = False
     mcp = create_mcp_server(cluster_transport=transport, use_env_auth=False)
-    ticket = "a" * 24 + ":" + "b" * 32
+    ticket = "b" * 32
+    result_json = json.dumps({"id": "native-wakeup", "at": "2030-01-01T00:00:00Z"})
+    transport.schedule_wakeup.return_value = result_json
     args = {"after": "15m", "reason": "Check CI", "ticket": ticket}
     async with Client(mcp) as client:
         with pytest.raises(ToolError, match="ticket"):
             await client.call_tool("schedule_wakeup", {"after": "15m", "reason": "Check CI"})
         with pytest.raises(ToolError, match="ticket"):
             await client.call_tool("schedule_wakeup", {**args, "ticket": "../bad"})
-        transport.record_wakeup.assert_not_awaited()
+        transport.schedule_wakeup.assert_not_awaited()
         result = await client.call_tool("schedule_wakeup", args)
-        receipt = json.loads(result.content[0].text)
-        transport.record_wakeup.assert_awaited_once_with(
-            ticket, receipt["id"], receipt["at"], "Check CI"
-        )
-        transport.record_wakeup.side_effect = RuntimeError("devbox offline")
+        assert result.content[0].text == result_json
+        transport.schedule_wakeup.assert_awaited_once()
+        assert transport.schedule_wakeup.await_args.args[0] == ticket
+        assert transport.schedule_wakeup.await_args.args[2] == "Check CI"
+        transport.schedule_wakeup.side_effect = RuntimeError("devbox offline")
         with pytest.raises(ToolError, match="devbox offline"):
             await client.call_tool("schedule_wakeup", args)
 
@@ -388,7 +381,8 @@ async def test_schedule_wakeup_and_switch_project_tools() -> None:
 
     transport = AsyncMock()
     transport.sbx_enabled = False
-    ticket = "a" * 24 + ":" + "b" * 32
+    ticket = "b" * 32
+    transport.schedule_wakeup.return_value = '{"id":"owner"}'
     mcp = create_mcp_server(cluster_transport=transport, use_env_auth=False)
     async with Client(mcp) as client:
         with pytest.raises(ToolError, match="ticket"):
@@ -396,26 +390,23 @@ async def test_schedule_wakeup_and_switch_project_tools() -> None:
                 "schedule_wakeup",
                 {"after": "5m", "reason": "Check CI status"},
             )
-        transport.record_wakeup.assert_not_awaited()
+        transport.schedule_wakeup.assert_not_awaited()
 
-        res1 = await client.call_tool(
+        before = datetime.now(UTC).replace(microsecond=0)
+        await client.call_tool(
             "schedule_wakeup",
             {"after": "5m", "reason": "Check CI status", "ticket": ticket},
         )
-        p1 = json.loads(res1.content[0].text)
-        assert p1["id"].startswith("w")
-        due1 = datetime.fromisoformat(p1["at"].replace("Z", "+00:00"))
-        assert due1 > datetime.now(UTC) + timedelta(minutes=4)
+        due = datetime.fromisoformat(transport.schedule_wakeup.await_args.args[1])
+        assert before <= due - timedelta(minutes=5) <= datetime.now(UTC)
 
-        future = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
-        res2 = await client.call_tool("schedule_wakeup", {"at": future, "ticket": ticket})
-        p2 = json.loads(res2.content[0].text)
-        assert p2["id"].startswith("w")
-        assert p2["id"] != p1["id"]
+        future = (datetime.now(UTC) + timedelta(hours=1)).replace(microsecond=0)
+        await client.call_tool("schedule_wakeup", {"at": future.isoformat(), "ticket": ticket})
+        assert datetime.fromisoformat(transport.schedule_wakeup.await_args.args[1]) == future
 
         for bad in (
             {},
-            {"after": "5m", "at": future},
+            {"after": "5m", "at": future.isoformat()},
             {"after": "0s"},
             {"after": "-5m"},
             {"after": "5w"},
@@ -425,7 +416,7 @@ async def test_schedule_wakeup_and_switch_project_tools() -> None:
             {"after": "5m", "reason": "x" * 513},
         ):
             with pytest.raises(ToolError):
-                await client.call_tool("schedule_wakeup", bad)
+                await client.call_tool("schedule_wakeup", {**bad, "ticket": ticket})
 
         sw = await client.call_tool("switch_project", {"cwd": "/home/yusing/projects/mekugi"})
         assert sw.content[0].text == "Project: /home/yusing/projects/mekugi"
@@ -467,6 +458,39 @@ async def test_schedule_wakeup_and_switch_project_tools() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ticketed", [False, True])
+async def test_process_listing_hides_turn_tickets_not_commit_ids(ticketed: bool) -> None:
+    from unittest.mock import AsyncMock
+
+    transport = AsyncMock()
+    transport.default_box = "dev"
+    transport.sbx_enabled = False
+    ticket = "c" * 32
+    code = 'text(await tools.exec_command({cmd:"git show ' + "d" * 40 + '"}))'
+    cell = "dev:2"
+    if ticketed:
+        code = f'// @exec: {{"receipt":"{ticket}"}}\n' + code
+        cell = f"dev:turn-{ticket}-2"
+    server = create_mcp_server(cluster_transport=transport, use_env_auth=False)
+    async with (
+        Client(server) as client,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=server.http_app()), base_url="http://test"
+        ) as web,
+    ):
+
+        async def execute(*args, **kwargs):
+            listing = (await web.get("/processes")).json()["processes"]
+            assert [p["command"] for p in listing] == ([] if ticketed else [code])
+            return {"status": "yielded", "cell_id": cell, "text": "Ready"}
+
+        transport.exec.side_effect = execute
+        await client.call_tool("exec", {"code": code})
+        listing = (await web.get("/processes")).json()["processes"]
+        assert [p["processId"] for p in listing] == ([] if ticketed else [cell])
+
+
+@pytest.mark.asyncio
 async def test_processes_endpoints_track_yielded_cells_and_stop() -> None:
     from starlette.testclient import TestClient
 
@@ -477,7 +501,13 @@ async def test_processes_endpoints_track_yielded_cells_and_stop() -> None:
         async def exec(
             self, code: str, *, box_name=None, yield_time_ms=10_000, max_output_tokens=10_000
         ):
-            return {"text": "Script running with cell ID arch-dev:cell-42.", "figures": []}
+            cell_id = f"{self.default_box}:cell-42"
+            return {
+                "text": f"Script running with cell ID {cell_id}.",
+                "cell_id": cell_id,
+                "status": "yielded",
+                "figures": [],
+            }
 
         async def wait(
             self,

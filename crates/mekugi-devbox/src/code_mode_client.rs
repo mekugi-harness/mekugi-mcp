@@ -1,6 +1,5 @@
-use crate::apply_patch::apply_patch_detailed;
+use crate::apply_patch::apply_patch;
 use crate::pty_manager::{ExecCommandMode, ExecCommandOptions, ProcessManager, WaitMode};
-use codex_code_mode::receipts::{ReceiptRecorder, record_fs_op, snapshot_before_fs_op};
 use codex_code_mode::{CodeModeNestedToolCall, GrpcCodeModeSessionProvider, execute_fs_op};
 use mekugi_transport::box_client::ExecOutcome;
 pub use mekugi_transport::cells::MAX_CELL_YIELD_TIME_MS;
@@ -117,7 +116,7 @@ pub struct CodeModeHostClient {
     workdir: PathBuf,
     supervisor: Arc<HostSupervisor>,
     process_manager: Arc<ProcessManager>,
-    max_yield_time_ms: u32,
+    pub(super) max_yield_time_ms: u32,
     session: Mutex<Option<Arc<Cells>>>,
 }
 
@@ -182,34 +181,12 @@ impl CodeModeHostClient {
     }
     pub async fn execute(
         &self,
-        code: &str,
-        yield_time_ms: Option<u32>,
-        max_output_tokens: Option<u32>,
-        workdir_override: Option<PathBuf>,
-        recorder: Option<Arc<ReceiptRecorder>>,
-    ) -> Result<ExecOutcome, String> {
-        self.execute_with_extra_tools(
-            code,
-            yield_time_ms,
-            max_output_tokens,
-            Vec::new(),
-            None,
-            workdir_override,
-            recorder,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn execute_with_extra_tools(
-        &self,
-        code: &str,
+        source: codex_code_mode::ParsedExecSource,
         yield_time_ms: Option<u32>,
         max_output_tokens: Option<u32>,
         extra_tools: Vec<String>,
         delegated_handler: Option<DelegatedToolHandler>,
         workdir_override: Option<PathBuf>,
-        recorder: Option<Arc<ReceiptRecorder>>,
     ) -> Result<ExecOutcome, String> {
         let mut enabled = mekugi_transport::mekugi_contract::devbox_nested_tool_definitions();
         for name in extra_tools {
@@ -226,13 +203,12 @@ impl CodeModeHostClient {
             pm: self.process_manager.clone(),
             workdir: workdir_override.unwrap_or_else(|| self.workdir.clone()),
             delegated_handler,
-            recorder,
         };
         self.cells()
             .await?
             .exec(
                 "",
-                code,
+                source,
                 yield_time_ms,
                 max_output_tokens,
                 enabled,
@@ -265,25 +241,6 @@ struct DevboxTools {
     pm: Arc<ProcessManager>,
     workdir: PathBuf,
     delegated_handler: Option<DelegatedToolHandler>,
-    recorder: Option<Arc<ReceiptRecorder>>,
-}
-
-fn format_argv_command(program: &str, args: &[String]) -> String {
-    std::iter::once(program)
-        .chain(args.iter().map(String::as_str))
-        .map(|arg| {
-            if arg.is_empty()
-                || arg
-                    .bytes()
-                    .any(|b| !(b.is_ascii_alphanumeric() || b"-_./:=@,+".contains(&b)))
-            {
-                format!("'{}'", arg.replace('\'', "'\\''"))
-            } else {
-                arg.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 #[async_trait::async_trait]
@@ -295,21 +252,9 @@ impl BoxTools for DevboxTools {
         if call.tool_name.namespace.as_deref() == Some("__mekugi_fs")
             && call.tool_name.name == "call"
         {
-            let has_rec = self.recorder.is_some();
-            let (args, res, before) = tokio::task::spawn_blocking(move || {
-                let before = has_rec
-                    .then(|| snapshot_before_fs_op(&args, &workdir))
-                    .flatten();
-                let res = execute_fs_op(&args, &workdir);
-                (args, res, before)
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-            let res = res?;
-            if let Some(rec) = &self.recorder {
-                record_fs_op(rec, &args, &res, before);
-            }
-            return Ok(res);
+            return tokio::task::spawn_blocking(move || execute_fs_op(&args, &workdir))
+                .await
+                .map_err(|e| e.to_string())?;
         }
         let result = match call.tool_name.name.as_str() {
             "exec_command" => {
@@ -317,28 +262,7 @@ impl BoxTools for DevboxTools {
                 if options.workdir.is_none() {
                     options.workdir = Some(workdir.to_string_lossy().into_owned());
                 }
-                let rec_meta = self.recorder.as_ref().map(|_| {
-                    let cmd = match &options.mode {
-                        ExecCommandMode::Shell { cmd, .. } => cmd.clone(),
-                        ExecCommandMode::Argv { program, args } => {
-                            format_argv_command(program, args)
-                        }
-                    };
-                    (cmd, options.workdir.clone())
-                });
-                pm.exec_command_detailed(options).await.map(|res| {
-                    if let (Some(rec), Some((cmd_for_rec, workdir_for_rec))) =
-                        (&self.recorder, rec_meta)
-                    {
-                        rec.record_run(
-                            cmd_for_rec,
-                            workdir_for_rec,
-                            res.exit_code,
-                            Some(res.output.as_str()),
-                        );
-                    }
-                    res.formatted
-                })
+                pm.exec_command(options).await
             }
             "wait_command" => {
                 let ids = args["session_ids"]
@@ -389,28 +313,8 @@ impl BoxTools for DevboxTools {
                         .unwrap_or("")
                         .to_owned()
                 };
-                let max_receipt_bytes = self
-                    .recorder
-                    .as_ref()
-                    .map(|_| codex_code_mode::receipts::MAX_RECEIPT_FILE_BYTES);
-                match tokio::task::spawn_blocking(move || {
-                    apply_patch_detailed(&patch_str, &workdir, max_receipt_bytes)
-                })
-                .await
-                {
-                    Ok(Ok((out, changes))) => {
-                        if let Some(rec) = &self.recorder {
-                            for ch in changes {
-                                rec.record_file_change(
-                                    ch.path,
-                                    ch.before.as_deref(),
-                                    ch.after.as_deref(),
-                                    ch.move_path,
-                                );
-                            }
-                        }
-                        Ok(out)
-                    }
+                match tokio::task::spawn_blocking(move || apply_patch(&patch_str, &workdir)).await {
+                    Ok(Ok(out)) => Ok(out),
                     Ok(Err(e)) => Err(e.to_string()),
                     Err(e) => Err(format!("apply_patch task panicked: {e}")),
                 }

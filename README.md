@@ -156,17 +156,22 @@ docker compose -f docker-compose.yml -f docker/devbox/compose.plane.yml \
   Both calls default to 10,000 ms and 10,000 output tokens.
 - **`list_boxes()`** lists devboxes and enabled live Docker Cloud Sandboxes
   with health, labels, host details and active cell and shell counts.
-- **`switch_project(cwd, box?)`** sets the directory for subsequent calls.
-- **`schedule_wakeup`** wakes an idle Mekugi thread once. Supply a delay
-  (`after`) or timestamp (`at`) and the turn ticket when provided.
+- **`switch_project(cwd, box?)`** sets the directory for standalone calls.
+  In a Mekugi thread, use `cd(path)` in a cell instead.
+- **`schedule_wakeup`** wakes an idle Mekugi thread once. It requires a
+  gRPC default devbox, a valid turn ticket and either a delay (`after`)
+  or a timestamp (`at`). HTTP supports ticketed `exec` and `wait` only.
 
 Update the MCP server and devbox agents together. Inside `exec`, call
 `tools.send_message_to_user_async({message})` to message the user or
 `tools.request_user_input_async({questions})` to ask without waiting.
-When Mekugi supplies a Gemini turn ticket, include it as `ticket` in the
-same argument object. The default devbox stores these messages for Mekugi,
-even when another box runs the cell. Set the default to the box running
-Mekugi so the reply reaches the right conversation.
+When Mekugi supplies a turn ticket, use the default devbox on the same
+machine and user as the app-server. Start each `exec` with the supplied
+`// @exec: {"receipt":"..."}` line. Mekugi runs the cell in the selected
+project with its normal tools and permissions. Pass the returned cell ID
+to `wait` unchanged. Give `schedule_wakeup` the same ticket as `ticket`;
+only the owning thread can confirm a scheduled wake-up. An expired or
+invalid ticket fails the call without running it elsewhere.
 
 In `exec`, call `text(ui.help())` for components. The `ui` tag returns
 a saved link to put on its own line in the reply:

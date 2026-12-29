@@ -341,50 +341,25 @@ impl BoxNode {
         }
     }
 
-    pub async fn record_messages(&self, receipt: pb::UserMessages) -> Result<(), TransportError> {
-        let timeout = Duration::from_secs(5);
-        match &self.transport {
-            BoxTransport::Grpc(pool) => pool
-                .next_client()
-                .record_messages(pool.build_request(receipt, timeout))
-                .await
-                .map(|_| ())
-                .map_err(|status| TransportError::Grpc {
-                    box_name: self.config.name.clone(),
-                    message: status.to_string(),
-                }),
-            BoxTransport::Http(http) => http
-                .client
-                .post(format!("{}/messages", http.base_url))
-                .timeout(timeout)
-                .json(&receipt)
-                .send()
-                .await
-                .and_then(reqwest::Response::error_for_status)
-                .map(|_| ())
-                .map_err(|err| TransportError::Http {
-                    box_name: self.config.name.clone(),
-                    message: err.to_string(),
-                }),
-        }
-    }
-
-    pub async fn record_wakeup(&self, receipt: pb::WakeupReceipt) -> Result<(), TransportError> {
+    pub async fn schedule_wakeup(
+        &self,
+        req: pb::ScheduleWakeupRequest,
+    ) -> Result<String, TransportError> {
         let BoxTransport::Grpc(pool) = &self.transport else {
             return Err(TransportError::Http {
                 box_name: self.config.name.clone(),
-                message: "Wake-up receipts require a gRPC devbox".into(),
+                message: "Wake-ups require a gRPC devbox".into(),
             });
         };
-        let request = pool.build_request(receipt, Duration::from_secs(5));
+        let request = pool.build_request(req, Duration::from_secs(15));
         pool.next_client()
-            .record_wakeup(request)
+            .schedule_wakeup(request)
             .await
+            .map(|resp| resp.into_inner().result)
             .map_err(|status| TransportError::Grpc {
                 box_name: self.config.name.clone(),
                 message: status.to_string(),
-            })?;
-        Ok(())
+            })
     }
 
     pub async fn exec(
@@ -395,7 +370,10 @@ impl BoxNode {
         workdir: Option<String>,
     ) -> Result<ExecOutcome, TransportError> {
         let clamped_yield = yield_time_ms.min(self.max_yield_time_ms);
-        let timeout = Duration::from_millis((u64::from(clamped_yield) + 12_000).max(15_000));
+        // An @exec pragma may override the requested yield up to the box cap.
+        // Only the server parses it. Allow the whole window to return a cell ID.
+        let timeout =
+            Duration::from_millis((u64::from(self.max_yield_time_ms) + 12_000).max(15_000));
 
         match &self.transport {
             BoxTransport::Grpc(pool) => {

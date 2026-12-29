@@ -9,7 +9,7 @@ name = "mekugi-devbox"
 path = "src/main.rs"
 
 [dependencies]
-codex-code-mode = { workspace = true, features = ["receipts"] }
+codex-code-mode.workspace = true
 tokio-util = { version = "0.7", features = ["rt"] }
 async-trait = "0.1"
 axum = "0.8"

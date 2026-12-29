@@ -3,6 +3,7 @@ mod code_mode_client;
 #[cfg(test)]
 mod fs_ops;
 mod local_state;
+mod native;
 mod pty_manager;
 mod systemd;
 
@@ -28,8 +29,8 @@ use tracing::{error, info, warn};
 
 use crate::code_mode_client::{CodeModeHostClient, HostSupervisor, MAX_CELL_YIELD_TIME_MS};
 use crate::local_state::{
-    ActiveCellMeta, PendingCellReceipt, extract_command_summary, now_unix_ms, record_exec_history,
-    spawn_local_control_socket, store_local_figures, write_active_cells_snapshot,
+    ActiveCellMeta, extract_command_summary, now_unix_ms, spawn_local_control_socket,
+    store_local_figures, write_active_cells_snapshot,
 };
 
 #[derive(Clone)]
@@ -40,7 +41,6 @@ struct AppState {
     os: String,
     arch: String,
     active_cells_meta: Arc<Mutex<HashMap<String, ActiveCellMeta>>>,
-    pending_receipts: Arc<Mutex<HashMap<String, PendingCellReceipt>>>,
 }
 
 impl AppState {
@@ -68,58 +68,6 @@ impl AppState {
         }
     }
 
-    async fn handle_exec_receipt(
-        &self,
-        is_running: bool,
-        started_ms: i64,
-        code: String,
-        cell_workdir: PathBuf,
-        recorder: Arc<codex_code_mode::receipts::ReceiptRecorder>,
-        outcome: &mekugi_transport::box_client::ExecOutcome,
-    ) {
-        if is_running {
-            let mut pending = PendingCellReceipt {
-                started_ms,
-                code,
-                workdir: cell_workdir,
-                recorder,
-                output: String::new(),
-            };
-            let text = outcome.text.clone();
-            let figures = outcome.figures.clone();
-            let pending = tokio::task::spawn_blocking(move || {
-                pending.append_chunk(&text, &figures);
-                pending
-            })
-            .await
-            .ok();
-            if let Some(pending) = pending {
-                self.pending_receipts
-                    .lock()
-                    .await
-                    .insert(outcome.cell_id.clone(), pending);
-            }
-        } else {
-            let finished_ms = now_unix_ms();
-            let text = outcome.text.clone();
-            let error_text = outcome.error_text.clone().unwrap_or_default();
-            let figures = outcome.figures.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                record_exec_history(
-                    started_ms,
-                    finished_ms,
-                    &code,
-                    &text,
-                    &error_text,
-                    &figures,
-                    recorder.as_ref(),
-                    &cell_workdir,
-                );
-            })
-            .await;
-        }
-    }
-
     async fn status_payload(&self) -> (bool, Value) {
         let running = self.client.is_host_running().await;
         let session_id = self.client.session_id().await;
@@ -138,16 +86,36 @@ impl AppState {
         });
         (running, payload)
     }
-}
 
-#[async_trait]
-impl DevboxBackend for AppState {
-    async fn exec(&self, req: pb::ExecRequest) -> Result<pb::ExecResponse, Status> {
-        if req.code.trim().is_empty() {
-            return Err(Status::invalid_argument(
-                "'code' must be a non-empty string",
-            ));
-        }
+    async fn execute(
+        &self,
+        req: pb::ExecStreamStart,
+        handler: Option<code_mode_client::DelegatedToolHandler>,
+    ) -> Result<pb::ExecResponse, Status> {
+        let (source, ticket) = codex_code_mode::parse_exec_source_with_receipt(&req.code)
+            .map_err(Status::invalid_argument)?;
+        let outcome = if let Some(ticket) = ticket {
+            native::exec(&ticket, source, &req, self.client.max_yield_time_ms).await?
+        } else {
+            self.local_exec(source, req, handler).await?
+        };
+        Ok(pb::ExecResponse {
+            cell_id: outcome.cell_id,
+            status: outcome.status,
+            text: outcome.text,
+            more_output: outcome.more_output,
+            error_text: outcome.error_text,
+            figures: outcome.figures,
+            messages: outcome.messages,
+        })
+    }
+
+    async fn local_exec(
+        &self,
+        source: codex_code_mode::ParsedExecSource,
+        req: pb::ExecStreamStart,
+        handler: Option<code_mode_client::DelegatedToolHandler>,
+    ) -> Result<mekugi_transport::box_client::ExecOutcome, Status> {
         let started_ms = now_unix_ms();
         let pending_key = format!("in-flight-{}", uuid::Uuid::new_v4());
         let cmd_summary = extract_command_summary(&req.code);
@@ -172,18 +140,15 @@ impl DevboxBackend for AppState {
             },
         );
         write_active_cells_snapshot(&self.active_cells_meta).await;
-        let cell_workdir = workdir_override
-            .clone()
-            .unwrap_or_else(|| self.client.workdir().to_path_buf());
-        let recorder = Arc::new(codex_code_mode::receipts::ReceiptRecorder::new());
         let outcome = match self
             .client
             .execute(
-                &req.code,
+                source,
                 Some(req.yield_time_ms),
                 (req.max_output_tokens > 0).then_some(req.max_output_tokens),
+                req.extra_tools,
+                handler,
                 workdir_override,
-                Some(recorder.clone()),
             )
             .await
         {
@@ -213,24 +178,24 @@ impl DevboxBackend for AppState {
             }
         }
         write_active_cells_snapshot(&self.active_cells_meta).await;
-        self.handle_exec_receipt(
-            is_running,
-            started_ms,
-            req.code,
-            cell_workdir,
-            recorder,
-            &outcome,
+        Ok(store_local_figures(outcome).await)
+    }
+}
+
+#[async_trait]
+impl DevboxBackend for AppState {
+    async fn exec(&self, req: pb::ExecRequest) -> Result<pb::ExecResponse, Status> {
+        self.execute(
+            pb::ExecStreamStart {
+                code: req.code,
+                yield_time_ms: req.yield_time_ms,
+                max_output_tokens: req.max_output_tokens,
+                workdir: req.workdir,
+                extra_tools: vec![],
+            },
+            None,
         )
-        .await;
-        Ok(pb::ExecResponse {
-            cell_id: outcome.cell_id,
-            status: outcome.status,
-            text: outcome.text,
-            more_output: outcome.more_output,
-            error_text: outcome.error_text,
-            figures: outcome.figures,
-            messages: outcome.messages,
-        })
+        .await
     }
 
     async fn exec_stream(
@@ -247,12 +212,6 @@ impl DevboxBackend for AppState {
                 "First ExecStream message must be ExecStreamStart",
             ));
         };
-        if start.code.trim().is_empty() {
-            return Err(Status::invalid_argument(
-                "'code' must be a non-empty string",
-            ));
-        }
-
         let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Vec<u8>, String>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let pending_reader = pending.clone();
@@ -305,71 +264,10 @@ impl DevboxBackend for AppState {
                 })
             });
 
-        let workdir_override = start
-            .workdir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let stream_workdir_str = workdir_override
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| self.client.workdir().display().to_string());
-        let cell_workdir = workdir_override
-            .clone()
-            .unwrap_or_else(|| self.client.workdir().to_path_buf());
-        let recorder = Arc::new(codex_code_mode::receipts::ReceiptRecorder::new());
-        let started_ms = now_unix_ms();
-        let outcome = self
-            .client
-            .execute_with_extra_tools(
-                &start.code,
-                Some(start.yield_time_ms),
-                (start.max_output_tokens > 0).then_some(start.max_output_tokens),
-                start.extra_tools,
-                Some(handler),
-                workdir_override,
-                Some(recorder.clone()),
-            )
-            .await
-            .map_err(Status::internal)?;
-        let is_running =
-            matches!(outcome.status.as_str(), "running" | "yielded") && !outcome.cell_id.is_empty();
-        if is_running {
-            self.active_cells_meta.lock().await.insert(
-                outcome.cell_id.clone(),
-                ActiveCellMeta {
-                    cell_id: outcome.cell_id.clone(),
-                    command: extract_command_summary(&start.code),
-                    workdir: stream_workdir_str,
-                    started_ms,
-                    stoppable: true,
-                },
-            );
-            write_active_cells_snapshot(&self.active_cells_meta).await;
-        }
-        self.handle_exec_receipt(
-            is_running,
-            started_ms,
-            start.code,
-            cell_workdir,
-            recorder,
-            &outcome,
-        )
-        .await;
+        let response = self.execute(start, Some(handler)).await?;
         let _ = outbound
             .send(Ok(pb::ExecStreamServerMsg {
-                msg: Some(pb::exec_stream_server_msg::Msg::FinalResponse(
-                    pb::ExecResponse {
-                        cell_id: outcome.cell_id,
-                        status: outcome.status,
-                        text: outcome.text,
-                        more_output: outcome.more_output,
-                        error_text: outcome.error_text,
-                        figures: outcome.figures,
-                        messages: outcome.messages,
-                    },
-                )),
+                msg: Some(pb::exec_stream_server_msg::Msg::FinalResponse(response)),
             }))
             .await;
         Ok(())
@@ -381,53 +279,25 @@ impl DevboxBackend for AppState {
                 "'cell_id' must be a non-empty string",
             ));
         }
-        let outcome = self
-            .client
-            .wait(
-                &req.cell_id,
-                Some(req.yield_time_ms),
-                (req.max_output_tokens > 0).then_some(req.max_output_tokens),
-                req.terminate,
-            )
-            .await
-            .map_err(Status::internal)?;
-        if matches!(outcome.status.as_str(), "running" | "yielded") {
-            let pending = self.pending_receipts.lock().await.remove(&req.cell_id);
-            if let Some(mut pending) = pending {
-                let text = outcome.text.clone();
-                let figures = outcome.figures.clone();
-                if let Ok(pending) = tokio::task::spawn_blocking(move || {
-                    pending.append_chunk(&text, &figures);
-                    pending
-                })
-                .await
-                {
-                    self.pending_receipts
-                        .lock()
-                        .await
-                        .insert(req.cell_id.clone(), pending);
-                }
-            } else {
-                let _ = store_local_figures(&outcome.figures);
-            }
+        let outcome = if let Some(route) = req.cell_id.strip_prefix(native::CELL_PREFIX) {
+            native::wait(route, &req, self.client.max_yield_time_ms).await?
         } else {
-            self.active_cells_meta.lock().await.remove(&req.cell_id);
-            write_active_cells_snapshot(&self.active_cells_meta).await;
-            let pending = self.pending_receipts.lock().await.remove(&req.cell_id);
-            if let Some(mut pending) = pending {
-                let finished_ms = now_unix_ms();
-                let text = outcome.text.clone();
-                let error_text = outcome.error_text.clone().unwrap_or_default();
-                let figures = outcome.figures.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    pending.append_chunk(&text, &figures);
-                    pending.finalize(finished_ms, &error_text);
-                })
-                .await;
-            } else {
-                let _ = store_local_figures(&outcome.figures);
+            let outcome = self
+                .client
+                .wait(
+                    &req.cell_id,
+                    Some(req.yield_time_ms),
+                    (req.max_output_tokens > 0).then_some(req.max_output_tokens),
+                    req.terminate,
+                )
+                .await
+                .map_err(Status::internal)?;
+            if !matches!(outcome.status.as_str(), "running" | "yielded") {
+                self.active_cells_meta.lock().await.remove(&req.cell_id);
+                write_active_cells_snapshot(&self.active_cells_meta).await;
             }
-        }
+            store_local_figures(outcome).await
+        };
         Ok(pb::WaitResponse {
             cell_id: outcome.cell_id,
             status: outcome.status,
@@ -454,12 +324,11 @@ impl DevboxBackend for AppState {
         })
     }
 
-    async fn record_messages(&self, receipt: pb::UserMessages) -> Result<(), Status> {
-        local_state::record_messages(receipt).await
-    }
-
-    async fn record_wakeup(&self, receipt: pb::WakeupReceipt) -> Result<(), Status> {
-        local_state::record_wakeup(receipt).await
+    async fn schedule_wakeup(
+        &self,
+        req: pb::ScheduleWakeupRequest,
+    ) -> Result<pb::ScheduleWakeupResponse, Status> {
+        native::schedule_wakeup(req).await
     }
 
     async fn get_code_mode_docs(&self) -> Result<pb::GetCodeModeDocsResponse, Status> {
@@ -507,45 +376,27 @@ async fn http_exec(
     Json(body): Json<HttpExecReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     state.authorize_http(&headers)?;
-    if body.code.trim().is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "'code' must be a non-empty string"})),
-        ));
-    }
-    let outcome = state
-        .client
-        .execute(
-            &body.code,
-            body.yield_time_ms,
-            body.max_output_tokens,
-            body.workdir
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from),
-            None,
-        )
+    let result = state
+        .exec(pb::ExecRequest {
+            code: body.code,
+            yield_time_ms: body
+                .yield_time_ms
+                .unwrap_or(codex_code_mode::DEFAULT_EXEC_YIELD_TIME_MS as u32),
+            max_output_tokens: body.max_output_tokens.unwrap_or_default(),
+            workdir: body.workdir,
+        })
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))))?;
-    Ok(Json(serde_json::to_value(outcome).unwrap_or_default()))
+        .map_err(http_error)?;
+    Ok(Json(json!(result)))
 }
 
-async fn http_messages(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(receipt): Json<pb::UserMessages>,
-) -> Result<StatusCode, (StatusCode, Json<Value>)> {
-    state.authorize_http(&headers)?;
-    state.record_messages(receipt).await.map_err(|err| {
-        let status = if err.code() == tonic::Code::InvalidArgument {
-            StatusCode::BAD_REQUEST
-        } else {
-            StatusCode::INTERNAL_SERVER_ERROR
-        };
-        (status, Json(json!({"error": err.message()})))
-    })?;
-    Ok(StatusCode::NO_CONTENT)
+fn http_error(err: Status) -> (StatusCode, Json<Value>) {
+    let status = if err.code() == tonic::Code::InvalidArgument {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    (status, Json(json!({"error": err.message()})))
 }
 
 async fn http_wait(
@@ -554,23 +405,18 @@ async fn http_wait(
     Json(body): Json<HttpWaitReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     state.authorize_http(&headers)?;
-    if body.cell_id.trim().is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "'cell_id' must be a non-empty string"})),
-        ));
-    }
-    let outcome = state
-        .client
-        .wait(
-            &body.cell_id,
-            body.yield_time_ms,
-            body.max_output_tokens,
-            body.terminate,
-        )
+    let result = state
+        .wait(pb::WaitRequest {
+            cell_id: body.cell_id,
+            yield_time_ms: body
+                .yield_time_ms
+                .unwrap_or(codex_code_mode::DEFAULT_WAIT_YIELD_TIME_MS as u32),
+            max_output_tokens: body.max_output_tokens.unwrap_or_default(),
+            terminate: body.terminate,
+        })
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))))?;
-    Ok(Json(serde_json::to_value(outcome).unwrap_or_default()))
+        .map_err(http_error)?;
+    Ok(Json(json!(result)))
 }
 
 async fn http_docs(
@@ -675,13 +521,8 @@ async fn main() {
     }
 
     let active_cells_meta = Arc::new(Mutex::new(HashMap::new()));
-    let pending_receipts = Arc::new(Mutex::new(HashMap::new()));
     write_active_cells_snapshot(&active_cells_meta).await;
-    let _control_socket = spawn_local_control_socket(
-        client.clone(),
-        active_cells_meta.clone(),
-        pending_receipts.clone(),
-    );
+    let _control_socket = spawn_local_control_socket(client.clone(), active_cells_meta.clone());
     let state = Arc::new(AppState {
         client: client.clone(),
         expected_token: expected_token.clone(),
@@ -689,7 +530,6 @@ async fn main() {
         os: env::consts::OS.to_owned(),
         arch: env::consts::ARCH.to_owned(),
         active_cells_meta,
-        pending_receipts,
     });
 
     let grpc_server = if !grpc_listen.trim().is_empty() {
@@ -717,7 +557,6 @@ async fn main() {
             .route("/health", get(http_health))
             .route("/exec", post(http_exec))
             .route("/wait", post(http_wait))
-            .route("/messages", post(http_messages))
             .route("/code-mode-docs", get(http_docs))
             .with_state(state);
 

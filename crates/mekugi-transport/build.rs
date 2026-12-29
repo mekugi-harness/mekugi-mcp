@@ -10,8 +10,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     tonic_prost_build::configure()
         .type_attribute(
-            ".mekugi.devbox.v1.UserMessages",
-            "#[derive(serde::Serialize, serde::Deserialize)]",
+            ".mekugi.devbox.v1.ExecResponse",
+            "#[derive(serde::Serialize)]",
+        )
+        .type_attribute(
+            ".mekugi.devbox.v1.WaitResponse",
+            "#[derive(serde::Serialize)]",
         )
         .build_server(true)
         .build_client(true)

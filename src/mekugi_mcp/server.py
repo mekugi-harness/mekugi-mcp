@@ -41,9 +41,8 @@ from mekugi_mcp.schema_sanitizer import GeminiSchemaSanitizerMiddleware
 logger = logging.getLogger(__name__)
 
 _FIGURE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
-_TURN_TICKET = re.compile(r"[a-f0-9]{24}:[a-f0-9]{32}")
+_TURN_TICKET = re.compile(r"\b[a-f0-9]{32}\b")
 _MAX_RECEIPT_LOOKUP_BYTES = 2 << 20
-_YIELDED_CELL_RE = re.compile(r"Script running with cell ID\s+([^\s.,;]+)")
 
 
 def _default_figure_dir() -> Path:
@@ -269,14 +268,8 @@ def create_mcp_server(
         for line in code.splitlines():
             stripped = line.strip()
             if stripped and not stripped.startswith("//"):
-                if _TURN_TICKET.search(stripped):
-                    return "code_mode.exec"
                 return stripped[:120]
         return "code_mode.exec"
-
-    def _extract_yielded_cell_id(output: str) -> str | None:
-        m = _YIELDED_CELL_RE.search(output)
-        return m.group(1) if m else None
 
     @mcp.custom_route("/processes", methods=["GET"])
     async def list_processes(_request: Request) -> JSONResponse:
@@ -376,21 +369,7 @@ def create_mcp_server(
             note = _store_figures(data.get("figures") or (), figure_dir)
             if note:
                 text += f"\n{note}"
-            batches: dict[str, list[str]] = {}
-            local = []
-            for raw in data.get("messages") or ():
-                event = json.loads(raw)
-                ticket = event.get("ticket")
-                if ticket is None:
-                    local.append(event["item"])
-                else:
-                    if not _TURN_TICKET.fullmatch(ticket):
-                        raise ValueError("invalid Mekugi turn ticket")
-                    batches.setdefault(ticket, []).append(
-                        json.dumps(event["item"], ensure_ascii=False)
-                    )
-            for ticket, items in batches.items():
-                await transport.record_messages(ticket, items)
+            local = [json.loads(raw)["item"] for raw in data.get("messages") or ()]
             if local:
                 # Only a client with the exact call and its unique result can look it up.
                 text += f"\nReceipt: {uuid.uuid4().hex}"
@@ -470,15 +449,16 @@ def create_mcp_server(
         cmd_summary = _summarize_command(code)
         session_key = _resolve_session_key(ctx)
         switched_workdir = switched_workdirs.get((session_key, box_label))
-        active_processes[temp_id] = {
-            "mcpSessionId": box_label,
-            "acpSessionId": "",
-            "processId": temp_id,
-            "command": cmd_summary,
-            "workdir": switched_workdir or "",
-            "box": box or "",
-            "cellId": "",
-        }
+        if not _TURN_TICKET.search(code):
+            active_processes[temp_id] = {
+                "mcpSessionId": box_label,
+                "acpSessionId": "",
+                "processId": temp_id,
+                "command": cmd_summary,
+                "workdir": switched_workdir or "",
+                "box": box or "",
+                "cellId": "",
+            }
         exec_kwargs: dict[str, Any] = {
             "box_name": box,
             "yield_time_ms": clamped_yield,
@@ -490,9 +470,12 @@ def create_mcp_server(
             data = await transport.exec(code, **exec_kwargs)
         finally:
             active_processes.pop(temp_id, None)
-        out_text = str(data["text"])
-        yielded_id = _extract_yielded_cell_id(out_text)
-        if yielded_id:
+        yielded_id = data.get("cell_id")
+        if (
+            data.get("status") in ("running", "yielded")
+            and yielded_id
+            and not _TURN_TICKET.search(yielded_id)
+        ):
             safe_proc_id = yielded_id.replace("/", "_")
             active_processes[yielded_id] = {
                 "mcpSessionId": box_label,
@@ -561,8 +544,7 @@ def create_mcp_server(
             max_output_tokens=int(max_output_tokens),
             terminate=bool(terminate),
         )
-        out_text = str(data["text"])
-        if terminate or not _extract_yielded_cell_id(out_text):
+        if terminate or data.get("status") not in ("running", "yielded"):
             active_processes.pop(cell_id, None)
         return await finish(f"wait:{cell_id}", data)
 
@@ -627,16 +609,13 @@ def create_mcp_server(
             at=at,
             reason=reason,
         )
-        reason = validated_reason
         if not ticket:
             raise ToolError(
                 "schedule_wakeup requires a Mekugi turn wake-up ticket; no wake-up was scheduled"
             )
         if not _TURN_TICKET.fullmatch(ticket):
             raise ToolError("invalid Mekugi wake-up ticket")
-        wid = f"w{uuid.uuid4().hex}"
-        await transport.record_wakeup(ticket, wid, iso, reason or "")
-        return json.dumps({"id": wid, "at": iso})
+        return await transport.schedule_wakeup(ticket, iso, validated_reason)
 
     @mcp.tool(
         name="switch_project",

@@ -10,7 +10,7 @@ use codex_tools::code_mode_mcp_contract::{
     ExecCommandSpecOptions, SHELL_HELPERS, build_mcp_exec_tool_description,
     create_exec_command_tool, create_wait_command_tool, create_write_stdin_tool,
     default_request_user_input_async_tool_spec, mcp_shell_guidance, schedule_wakeup_tool_spec,
-    send_message_to_user_async_tool_spec, switch_project_tool_spec,
+    send_message_to_user_async_tool_spec, title_tool_spec,
     validate_schedule_wakeup_args as mekugi_validate_schedule_wakeup_args, wait_tool_spec,
 };
 use codex_tools::{ToolSpec, collect_code_mode_tool_definitions};
@@ -24,8 +24,8 @@ const EXEC_SUMMARY_LINE: &str = "Run shell commands, read/edit code and reposito
 
 const MCP_BRIDGE_NOTES: &str = "MCP bridge notes:\n\
 - `yield_time_ms` is capped at 25000 ms to stay within Gemini Web's tool timeout; if still running, continue with `wait` using the returned `cell_id`.\n\
-- This MCP server returns text-only tool results: use `text(...)` for all output. `image()`, `audio()`, and `generatedImage()` are returned as truncated text placeholders rather than binary media blocks.\n\
-- Figures emitted via `figure(spec)` are saved automatically by the MCP server. To render a saved figure in Mekugi WebUI, include its returned `[Figure: <title>](mekugi:figure/<id>)` link on its own line in your reply.";
+- Gemini Devbox returns text. Do not dump raw base64 via `text()`; write large data to files instead.\n\
+- Use `ui` for interactive answers. Include any returned `[Figure: <title>](mekugi:figure/<id>)` link on its own line.";
 
 const SBX_HELPER_SECTION: &str = "Docker Cloud Sandboxes lifecycle helpers available on global `sbx`:\n\
 - `await sbx.list()`: list active/stopped Docker Cloud Sandboxes (returns `{ box_name, name, uid, display_name, status, image, kits, cpus, memory_mib, labels, ports }`).\n\
@@ -226,19 +226,10 @@ pub fn sandbox_nested_tool_definitions() -> Vec<ToolDefinition> {
     defs
 }
 
-/// Async user communication tool definitions derived from Mekugi with the
-/// optional MCP `ticket` parameter added.
 pub fn async_user_tool_definitions() -> Vec<ToolDefinition> {
-    let ticket_schema = json!({
-        "type": "string",
-        "description": "Copy this turn's Mekugi ticket verbatim when supplied."
-    });
     let mut ask = spec_to_definition(&default_request_user_input_async_tool_spec());
-    add_schema_property(&mut ask, "ticket", ticket_schema.clone());
     ask.pauses_cell_deadline = false;
-
     let mut msg = spec_to_definition(&send_message_to_user_async_tool_spec());
-    add_schema_property(&mut msg, "ticket", ticket_schema);
     msg.pauses_cell_deadline = false;
 
     vec![ask, msg]
@@ -270,8 +261,7 @@ fn spec_description(spec: &ToolSpec) -> String {
     }
 }
 
-/// Renders all top-level MCP tool descriptions and parameter docs directly from
-/// Mekugi's `codex-tools` and `codex-code-mode`.
+/// Compose Mekugi's canonical tool docs with Devbox-only routing options.
 pub fn render_mcp_tool_specs(
     default_exec_yield_time_ms: u64,
     sbx_enabled: bool,
@@ -291,7 +281,12 @@ pub fn render_mcp_tool_specs(
     if sbx_enabled {
         sections.push(SBX_HELPER_SECTION.to_string());
     }
-    sections.push(MCP_BRIDGE_NOTES.to_string());
+    sections.push(format!(
+        "{MCP_BRIDGE_NOTES}\n\
+         - With a Mekugi turn receipt: `tools.title`{}\n\
+         - Only if a step limit interrupts a Gemini task after tool use, a final line containing just `[mekugi:continue]` requests another step.",
+        spec_description(&title_tool_spec())
+    ));
     sections.push(CODE_MODE_CLIENT_EXAMPLE.to_string());
     let exec_description = sections.join("\n\n");
 
@@ -308,9 +303,12 @@ pub fn render_mcp_tool_specs(
     );
     let schedule_wakeup_params = extract_param_descriptions(&wakeup_spec);
 
-    let switch_spec = switch_project_tool_spec();
-    let switch_project_description = spec_description(&switch_spec);
-    let switch_project_params = extract_param_descriptions(&switch_spec);
+    // Only the cluster has a session default per box. Native threads own
+    // their own directory and no longer publish a switch_project tool.
+    let switch_project_description =
+        "Set the default workdir for standalone calls on one box. In a Mekugi turn, use cd(path) in exec.".into();
+    let switch_project_params =
+        BTreeMap::from([("cwd".into(), "Absolute directory on the target box.".into())]);
 
     CanonicalMcpToolSpecs {
         exec_description,

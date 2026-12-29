@@ -57,23 +57,7 @@ struct Delegate {
 }
 
 impl Delegate {
-    fn record(&self, name: &str, mut args: Value) -> Result<Value, String> {
-        let ticket = args.as_object_mut().and_then(|o| o.remove("ticket"));
-        if let Some(t) = &ticket {
-            let (chat, turn) = t
-                .as_str()
-                .and_then(|s| s.split_once(':'))
-                .unwrap_or_default();
-            if chat.len() != 24
-                || turn.len() != 32
-                || !chat
-                    .bytes()
-                    .chain(turn.bytes())
-                    .all(|b| b.is_ascii_hexdigit())
-            {
-                return Err("Invalid Mekugi turn ticket".into());
-            }
-        }
+    fn record(&self, name: &str, args: Value) -> Result<Value, String> {
         let mut item = json!({"type":"agentMessage","id":Uuid::new_v4().simple().to_string(),"delivery":"async","text":""});
         let result = if name == ASK {
             let (body, questions) = cm::async_questions(args)?;
@@ -85,7 +69,7 @@ impl Delegate {
             item["text"] = json!(cm::async_message(args)?);
             json!({"accepted":true})
         };
-        let event = json!({"ticket":ticket,"item":item}).to_string();
+        let event = json!({"item": item}).to_string();
         let mut messages = self.messages.lock().unwrap();
         if messages.bytes + event.len() > 1024 * 1024 || messages.events.len() >= 256 {
             return Err("cell receipt full".into());
@@ -157,37 +141,42 @@ impl Cells {
     pub async fn exec(
         &self,
         box_name: &str,
-        code: &str,
+        parsed: cm::ParsedExecSource,
         yield_ms: Option<u32>,
         tokens: Option<u32>,
         mut enabled_tools: Vec<ToolDefinition>,
         tools: Box<dyn BoxTools>,
     ) -> Result<ExecOutcome, String> {
-        let parsed = cm::parse_exec_source(code)?;
-        enabled_tools.extend(crate::mekugi_contract::async_user_tool_definitions());
-        let request = cm::ExecuteRequest {
-            tool_call_id: format!("call-{}", Uuid::new_v4().simple()),
-            enabled_tools,
-            source: parsed.code,
-            yield_time_ms: Some(
-                parsed
-                    .yield_time_ms
-                    .or(yield_ms.map(u64::from))
-                    .unwrap_or(cm::DEFAULT_EXEC_YIELD_TIME_MS)
-                    .min(self.max_yield_ms),
-            ),
-            max_output_tokens: Some(
-                parsed
-                    .max_output_tokens
-                    .unwrap_or_else(|| budget(tokens))
-                    .max(100),
-            ),
+        let mut parsed = with_limits(parsed, yield_ms, tokens, self.max_yield_ms);
+        if parsed.recover.is_some() {
+            // An edit is not a script. The original already has its preamble.
+            parsed.code = crate::sbx::preamble::strip_sbx_preamble(&parsed.code).into_owned();
+        }
+        let call = format!("call-{}", Uuid::new_v4().simple());
+        let attempt = match self.session.recovery.prepare(parsed, &call, None)? {
+            cm::ExecPlan::Execute(attempt) => attempt,
+            cm::ExecPlan::Duplicate(handle) => {
+                return Ok(ExecOutcome {
+                    box_name: box_name.into(),
+                    cell_id: String::new(),
+                    status: "completed".into(),
+                    text: format!("Recovery already submitted: {handle}"),
+                    more_output: false,
+                    error_text: None,
+                    figures: vec![],
+                    messages: vec![],
+                });
+            }
         };
+        enabled_tools.extend(crate::mekugi_contract::async_user_tool_definitions());
         let delegate = Arc::new(Delegate {
             tools,
             messages: Mutex::default(),
         });
-        let response = self.session.execute(request, delegate.clone()).await?;
+        let response = self
+            .session
+            .execute(attempt, enabled_tools, delegate.clone())
+            .await?;
         Ok(Self::finish(
             box_name,
             WaitOutcome::LiveCell(response),
@@ -307,7 +296,30 @@ impl Cells {
     }
 }
 
-fn budget(tokens: Option<u32>) -> usize {
+/// Use the same MCP budgets for local and forwarded cells.
+pub fn with_limits(
+    mut source: cm::ParsedExecSource,
+    yield_ms: Option<u32>,
+    tokens: Option<u32>,
+    max_yield_ms: u64,
+) -> cm::ParsedExecSource {
+    source.yield_time_ms = Some(
+        source
+            .yield_time_ms
+            .or(yield_ms.map(u64::from))
+            .unwrap_or(cm::DEFAULT_EXEC_YIELD_TIME_MS)
+            .min(max_yield_ms),
+    );
+    source.max_output_tokens = Some(
+        source
+            .max_output_tokens
+            .unwrap_or_else(|| budget(tokens))
+            .max(100),
+    );
+    source
+}
+
+pub fn budget(tokens: Option<u32>) -> usize {
     tokens
         .filter(|&n| n > 0)
         .map(|n| n as usize)

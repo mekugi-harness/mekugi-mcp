@@ -380,24 +380,7 @@ fn write_exact(path: &Path, content: &str, mode_override: Option<u32>) -> Result
     Ok(())
 }
 
-#[derive(Debug, Clone)]
-pub struct AppliedFileChange {
-    pub path: String,
-    pub before: Option<String>,
-    pub after: Option<String>,
-    pub move_path: Option<PathBuf>,
-}
-
-#[cfg(test)]
 pub fn apply_patch(patch_text: &str, workdir: &Path) -> Result<String, PatchError> {
-    apply_patch_detailed(patch_text, workdir, None).map(|(out, _)| out)
-}
-
-pub fn apply_patch_detailed(
-    patch_text: &str,
-    workdir: &Path,
-    max_receipt_bytes: Option<u64>,
-) -> Result<(String, Vec<AppliedFileChange>), PatchError> {
     let base = fs::canonicalize(workdir).unwrap_or_else(|_| normalize_path(workdir));
     let ops = parse_patch(patch_text, &base)?;
 
@@ -405,7 +388,6 @@ pub fn apply_patch_detailed(
     let mut staged: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
     let mut staged_modes: BTreeMap<PathBuf, u32> = BTreeMap::new();
     let mut summary = Vec::new();
-    let mut changes = Vec::new();
 
     for op in ops {
         match op {
@@ -414,44 +396,14 @@ pub fn apply_patch_detailed(
                 target,
                 content,
             } => {
-                if let Some(max_bytes) = max_receipt_bytes {
-                    changes.push(AppliedFileChange {
-                        path: rel.clone(),
-                        before: None,
-                        after: (content.len() as u64 <= max_bytes).then(|| content.clone()),
-                        move_path: None,
-                    });
-                }
                 staged.insert(target, Some(content));
                 summary.push(format!("A {rel}"));
             }
             PatchOp::Delete { rel, target } => {
-                let before = match staged.get(&target) {
-                    Some(Some(s)) => max_receipt_bytes
-                        .and_then(|max_bytes| (s.len() as u64 <= max_bytes).then(|| s.clone())),
-                    Some(None) => {
-                        return Err(PatchError(format!("Cannot delete missing file: {rel}")));
-                    }
-                    None => {
-                        if !target.is_file() {
-                            return Err(PatchError(format!("Cannot delete missing file: {rel}")));
-                        }
-                        max_receipt_bytes.and_then(|max_bytes| {
-                            let meta = fs::symlink_metadata(&target).ok()?;
-                            if !meta.file_type().is_file() || meta.len() > max_bytes {
-                                return None;
-                            }
-                            fs::read_to_string(&target).ok()
-                        })
-                    }
-                };
-                if max_receipt_bytes.is_some() {
-                    changes.push(AppliedFileChange {
-                        path: rel.clone(),
-                        before,
-                        after: None,
-                        move_path: None,
-                    });
+                if matches!(staged.get(&target), Some(None))
+                    || !staged.contains_key(&target) && !target.is_file()
+                {
+                    return Err(PatchError(format!("Cannot delete missing file: {rel}")));
                 }
                 staged.insert(target, None);
                 summary.push(format!("D {rel}"));
@@ -487,28 +439,12 @@ pub fn apply_patch_detailed(
                         use std::os::unix::fs::PermissionsExt;
                         staged_modes.insert(mto.clone(), meta.permissions().mode() & 0o7777);
                     }
-                    if let Some(max_bytes) = max_receipt_bytes {
-                        changes.push(AppliedFileChange {
-                            path: rel.clone(),
-                            before: (original.len() as u64 <= max_bytes).then_some(original),
-                            after: (updated.len() as u64 <= max_bytes).then(|| updated.clone()),
-                            move_path: Some(PathBuf::from(&mrel)),
-                        });
-                    }
                     if mto != source {
                         staged.insert(source, None);
                     }
                     staged.insert(mto, Some(updated));
                     summary.push(format!("M {rel} -> {mrel}"));
                 } else {
-                    if let Some(max_bytes) = max_receipt_bytes {
-                        changes.push(AppliedFileChange {
-                            path: rel.clone(),
-                            before: (original.len() as u64 <= max_bytes).then_some(original),
-                            after: (updated.len() as u64 <= max_bytes).then(|| updated.clone()),
-                            move_path: None,
-                        });
-                    }
                     staged.insert(source, Some(updated));
                     summary.push(format!("M {rel}"));
                 }
@@ -587,7 +523,7 @@ pub fn apply_patch_detailed(
             )
         )
     };
-    Ok((text, changes))
+    Ok(text)
 }
 
 #[cfg(test)]

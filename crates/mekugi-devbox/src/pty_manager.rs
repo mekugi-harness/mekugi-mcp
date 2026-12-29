@@ -55,13 +55,6 @@ pub enum WaitMode {
     All,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExecCommandResult {
-    pub formatted: String,
-    pub exit_code: Option<i32>,
-    pub output: String,
-}
-
 #[derive(Debug)]
 pub struct ExecCommandOptions {
     pub mode: ExecCommandMode,
@@ -286,17 +279,7 @@ impl ProcessManager {
         env
     }
 
-    #[cfg(test)]
     pub async fn exec_command(&self, options: ExecCommandOptions) -> Result<String, String> {
-        self.exec_command_detailed(options)
-            .await
-            .map(|r| r.formatted)
-    }
-
-    pub async fn exec_command_detailed(
-        &self,
-        options: ExecCommandOptions,
-    ) -> Result<ExecCommandResult, String> {
         if options.tty && options.stdin.is_some() {
             return Err("exec_command 'stdin' is not supported when 'tty' is true".into());
         }
@@ -458,7 +441,7 @@ impl ProcessManager {
             .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
             .max(100);
 
-        self.wait_for_session_detailed(session_id, managed, wait_ms, max_tokens)
+        self.wait_for_session(session_id, managed, wait_ms, max_tokens)
             .await
     }
 
@@ -646,18 +629,6 @@ Output:
         wait_ms: u64,
         max_tokens: usize,
     ) -> Result<String, String> {
-        self.wait_for_session_detailed(session_id, managed, wait_ms, max_tokens)
-            .await
-            .map(|r| r.formatted)
-    }
-
-    async fn wait_for_session_detailed(
-        &self,
-        session_id: i64,
-        managed: Arc<ManagedSession>,
-        wait_ms: u64,
-        max_tokens: usize,
-    ) -> Result<ExecCommandResult, String> {
         let deadline = Instant::now() + Duration::from_millis(wait_ms);
         let mut exit_watch = managed.exit_rx.clone();
         loop {
@@ -691,21 +662,13 @@ Output:
             if let Some(removed) = map.remove(&session_id) {
                 removed.abort_background_tasks().await;
             }
-            Ok(ExecCommandResult {
-                formatted: format!(
-                    "Wall time: {elapsed:.4} seconds\nProcess exited with code {code}\nOutput:\n{output}"
-                ),
-                exit_code: Some(code),
-                output,
-            })
+            Ok(format!(
+                "Wall time: {elapsed:.4} seconds\nProcess exited with code {code}\nOutput:\n{output}"
+            ))
         } else {
-            Ok(ExecCommandResult {
-                formatted: format!(
-                    "Wall time: {elapsed:.4} seconds\nProcess running with session ID {session_id}\nOutput:\n{output}"
-                ),
-                exit_code: None,
-                output,
-            })
+            Ok(format!(
+                "Wall time: {elapsed:.4} seconds\nProcess running with session ID {session_id}\nOutput:\n{output}"
+            ))
         }
     }
 

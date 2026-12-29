@@ -1,3 +1,6 @@
+use codex_code_mode::devbox::{Call, Reply, TurnSocket};
+use mekugi_transport::pb::ScheduleWakeupRequest;
+use mekugi_transport::sbx::preamble::inject_sbx_preamble;
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -78,6 +81,128 @@ async fn start_devbox(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("mekugi-devbox did not become healthy in time");
+}
+
+async fn assert_native_routes(
+    cluster: &ClusterManager,
+    unauthorized: &ClusterManager,
+    http_port: u16,
+) {
+    let owner = TurnSocket::bind().unwrap();
+    let ticket = owner.ticket().simple().to_string();
+    let request = ScheduleWakeupRequest {
+        ticket: ticket.clone(),
+        at: "2030-01-01T00:00:00Z".into(),
+        reason: Some("Check CI".into()),
+    };
+    let default = cluster.resolve_box(None).unwrap();
+    let other = unauthorized.resolve_box(None).unwrap();
+    assert!(other.schedule_wakeup(request.clone()).await.is_err());
+    let invalid = ScheduleWakeupRequest {
+        ticket: "../unknown".into(),
+        ..request.clone()
+    };
+    assert!(default.schedule_wakeup(invalid).await.is_err());
+
+    let native = async {
+        let (call, reply) = owner.accept().await.unwrap();
+        assert_eq!(
+            call,
+            Call::ScheduleWakeup {
+                at: request.at.clone(),
+                reason: request.reason.clone()
+            }
+        );
+        reply
+            .respond(Reply {
+                text: r#"{"id":"native-wakeup"}"#.into(),
+                success: true,
+                yielded: None,
+            })
+            .await
+            .unwrap();
+
+        let (Call::Exec { input }, reply) = owner.accept().await.unwrap() else {
+            panic!("missing exec")
+        };
+        let parsed = codex_code_mode::parse_exec_source(&input).unwrap();
+        assert_eq!(parsed.code, "text('local must not run')");
+        assert_eq!(parsed.max_output_tokens, Some(333));
+        assert_eq!(parsed.yield_time_ms, Some(25_000));
+        reply
+            .respond(Reply {
+                text: "Script running with cell ID 42".into(),
+                success: true,
+                yielded: Some("42".into()),
+            })
+            .await
+            .unwrap();
+
+        let (wait, reply) = owner.accept().await.unwrap();
+        assert_eq!(
+            wait,
+            Call::Wait {
+                cell_id: "42".into(),
+                yield_time_ms: 2000,
+                max_tokens: Some(555),
+                terminate: true,
+            }
+        );
+        reply
+            .respond(Reply {
+                text: "stopped by owner".into(),
+                success: true,
+                yielded: None,
+            })
+            .await
+            .unwrap();
+    };
+    let source = format!(
+        "// @exec: {{\"receipt\":\"{ticket}\",\"yield_time_ms\":50000}}\ntext('local must not run')"
+    );
+    let mcp = async {
+        let result = default.schedule_wakeup(request.clone()).await.unwrap();
+        assert_eq!(result, r#"{"id":"native-wakeup"}"#);
+        let exec = default
+            .exec_with_tool_callback(
+                inject_sbx_preamble(&source),
+                200,
+                333,
+                Some("/not/the/project".into()),
+                vec!["sbx_call".into()],
+                |_, _| async { panic!("no local delegation") },
+            )
+            .await
+            .unwrap();
+        assert!(exec.text.contains(&exec.cell_id));
+        let wait = cluster
+            .wait(&exec.cell_id, None, 2000, 555, true)
+            .await
+            .unwrap();
+        assert_eq!(wait.text, "stopped by owner");
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(native, mcp);
+    })
+    .await
+    .unwrap();
+    drop(owner);
+    assert!(default.schedule_wakeup(request).await.is_err());
+    assert!(
+        cluster
+            .exec(None, source.clone(), 200, 333, None)
+            .await
+            .is_err()
+    );
+    let http = ClusterConfig::single_box(
+        Some("beta"),
+        format!("http://127.0.0.1:{http_port}"),
+        Some("tok-b".into()),
+    )
+    .validate(None)
+    .unwrap();
+    let http = ClusterManager::new(http, None).unwrap();
+    assert!(http.exec(None, source, 200, 333, None).await.is_err());
 }
 
 #[tokio::test]
@@ -172,30 +297,8 @@ async fn test_rust_devbox_multi_box_cluster_e2e() {
 
     let cluster = ClusterManager::new(cfg, None).unwrap();
 
-    let chat = "a".repeat(24);
-    let turn = "b".repeat(32);
-    let receipt = mekugi_transport::pb::WakeupReceipt {
-        ticket: format!("{chat}:{turn}"),
-        id: "w1".into(),
-        at: "2030-01-01T00:00:00Z".into(),
-        reason: "Check CI".into(),
-    };
-    let journal = dir_a.join(format!("mekugi/devbox-wakeups/{chat}.jsonl"));
-    let unauthorized = bad_cluster.resolve_box(None).unwrap();
-    assert!(unauthorized.record_wakeup(receipt.clone()).await.is_err());
+    assert_native_routes(&cluster, &bad_cluster, http_b).await;
     let default = cluster.resolve_box(None).unwrap();
-    let mut invalid = receipt.clone();
-    invalid.ticket = format!("../{}:{turn}", "a".repeat(21));
-    assert!(default.record_wakeup(invalid).await.is_err());
-    assert!(!journal.exists());
-    default.record_wakeup(receipt.clone()).await.unwrap();
-    let saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(journal).unwrap()).unwrap();
-    assert_eq!(saved["id"], receipt.id);
-    assert_eq!(saved["at"], receipt.at);
-    assert_eq!(saved["turn"], turn);
-    assert_eq!(saved["reason"], receipt.reason);
-    assert!(saved["startedMs"].as_i64().unwrap() > 0);
 
     let interaction = cluster.exec(Some("beta"), r#"
         ui`<Text>Deployment</Text>`;
@@ -228,50 +331,6 @@ async fn test_rust_devbox_multi_box_cluster_e2e() {
     for private in ["Targets", "Latency", "Started", "mekugi-view"] {
         assert!(!interaction.text.contains(private), "{}", interaction.text);
     }
-    let messages = mekugi_transport::pb::UserMessages {
-        ticket: receipt.ticket.clone(),
-        items: vec![first["item"].to_string()],
-    };
-    assert!(
-        unauthorized
-            .record_messages(messages.clone())
-            .await
-            .is_err()
-    );
-    for token in ["wrong-tok", "tok-b"] {
-        let config = ClusterConfig::single_box(
-            Some("beta"),
-            format!("http://127.0.0.1:{http_b}"),
-            Some(token.into()),
-        )
-        .validate(None)
-        .unwrap();
-        let http = ClusterManager::new(config, None).unwrap();
-        let result = http
-            .resolve_box(None)
-            .unwrap()
-            .record_messages(messages.clone())
-            .await;
-        if token == "wrong-tok" {
-            assert!(result.is_err());
-        } else {
-            result.unwrap();
-        }
-    }
-    let http_saved: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(dir_b.join(format!("mekugi/devbox-messages/{chat}.jsonl"))).unwrap(),
-    )
-    .unwrap();
-    default.record_messages(messages).await.unwrap();
-    let saved: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(dir_a.join(format!("mekugi/devbox-messages/{chat}.jsonl"))).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(http_saved["items"], saved["items"]);
-    assert_eq!(http_saved["turn"], turn);
-    assert_eq!(saved["items"][0], first["item"]);
-    assert_eq!(saved["turn"], turn);
-
     // 3. list_boxes + GetCodeModeDocs over gRPC
     let boxes = cluster.list_boxes(1500).await;
     assert_eq!(boxes.len(), 3);

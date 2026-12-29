@@ -33,11 +33,13 @@ pub trait DevboxBackend: Send + Sync + 'static {
         ))
     }
     async fn wait(&self, req: pb::WaitRequest) -> Result<pb::WaitResponse, Status>;
-    async fn record_messages(&self, _receipt: pb::UserMessages) -> Result<(), Status> {
-        Err(Status::unimplemented("This devbox cannot record messages"))
-    }
-    async fn record_wakeup(&self, _receipt: pb::WakeupReceipt) -> Result<(), Status> {
-        Err(Status::unimplemented("This devbox cannot record wake-ups"))
+    async fn schedule_wakeup(
+        &self,
+        _req: pb::ScheduleWakeupRequest,
+    ) -> Result<pb::ScheduleWakeupResponse, Status> {
+        Err(Status::unimplemented(
+            "This devbox cannot schedule wake-ups",
+        ))
     }
     async fn get_info(&self) -> Result<pb::GetInfoResponse, Status>;
     async fn get_code_mode_docs(&self) -> Result<pb::GetCodeModeDocsResponse, Status>;
@@ -109,22 +111,15 @@ impl<B: DevboxBackend> DevboxAgent for DevboxAgentService<B> {
         Ok(Response::new(resp))
     }
 
-    async fn record_messages(
+    async fn schedule_wakeup(
         &self,
-        request: Request<pb::UserMessages>,
-    ) -> Result<Response<pb::RecordMessagesResponse>, Status> {
+        request: Request<pb::ScheduleWakeupRequest>,
+    ) -> Result<Response<pb::ScheduleWakeupResponse>, Status> {
         self.authorize(&request)?;
-        self.backend.record_messages(request.into_inner()).await?;
-        Ok(Response::new(pb::RecordMessagesResponse {}))
-    }
-
-    async fn record_wakeup(
-        &self,
-        request: Request<pb::WakeupReceipt>,
-    ) -> Result<Response<pb::RecordWakeupResponse>, Status> {
-        self.authorize(&request)?;
-        self.backend.record_wakeup(request.into_inner()).await?;
-        Ok(Response::new(pb::RecordWakeupResponse {}))
+        self.backend
+            .schedule_wakeup(request.into_inner())
+            .await
+            .map(Response::new)
     }
 
     async fn get_info(
