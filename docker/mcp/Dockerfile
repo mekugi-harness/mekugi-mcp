@@ -2,12 +2,12 @@ FROM python:3.14-slim AS build
 COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /bin/uv
 
 WORKDIR /app
-COPY pyproject.toml ./
-RUN uv sync --no-dev --no-install-project
+COPY pyproject.toml uv.lock ./
+RUN uv sync --locked --no-dev --no-install-project
 
 COPY README.md ./
 COPY src ./src
-RUN uv sync --no-dev --no-editable
+RUN uv sync --locked --no-dev --no-editable
 
 FROM python:3.14-slim
 ENV PYTHONUNBUFFERED=1 \

@@ -96,9 +96,9 @@ discovery and standalone execution are no longer supported.
 With [uv](https://docs.astral.sh/uv/) and Python 3.12 or newer:
 
 ```sh
-uv run ruff check
-uv run ruff format --check
-uv run pytest -q
+uv run --locked ruff check
+uv run --locked ruff format --check
+uv run --locked pytest -q
 ```
 
 The tests drive FastMCP, including authorization and Streamable HTTP,

@@ -24,9 +24,9 @@ jobs:
         with:
           version: "0.14.0"
           python-version: "3.14"
-      - run: uv run ruff check
-      - run: uv run ruff format --check
-      - run: uv run pytest -q
+      - run: uv run --locked ruff check
+      - run: uv run --locked ruff format --check
+      - run: uv run --locked pytest -q
 
   build:
     name: Build ${{ matrix.platform.target }}
