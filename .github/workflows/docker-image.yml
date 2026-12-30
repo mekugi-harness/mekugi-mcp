@@ -5,12 +5,6 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
-    inputs:
-      mekugi_version:
-        description: 'Mekugi host: pinned (Cargo.toml), release tag, branch or commit SHA'
-        required: false
-        default: 'pinned'
-        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -20,17 +14,27 @@ env:
   REGISTRY: ghcr.io
 
 jobs:
+  check:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.14.0"
+          python-version: "3.14"
+      - run: uv run --locked ruff check
+      - run: uv run --locked ruff format --check
+      - run: uv run --locked pytest -q
+
   build:
-    name: Build ${{ matrix.image.name }} (${{ matrix.platform.target }})
+    name: Build ${{ matrix.platform.target }}
+    needs: check
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       fail-fast: false
       matrix:
-        image:
-          - name: mekugi-mcp
-            dockerfile: docker/mcp/Dockerfile
-          - name: mekugi-devbox
-            dockerfile: docker/devbox/Dockerfile
         platform:
           - target: linux/amd64
             slug: linux-amd64
@@ -47,19 +51,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Free disk space
-        if: matrix.platform.runner == 'ubuntu-24.04' && matrix.image.name == 'mekugi-devbox'
-        run: |
-          df -h /
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /usr/local/lib/android \
-            /opt/ghc \
-            /opt/hostedtoolcache/CodeQL \
-            /usr/share/swift
-          docker system prune -af || true
-          df -h /
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -74,49 +65,24 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.image.name }}
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/mekugi-mcp
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,prefix=sha-
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
 
-      - name: Resolve mekugi cache key
-        id: mekugi_ref
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          MEKUGI_VERSION: ${{ inputs.mekugi_version || 'pinned' }}
-        run: |
-          set -euo pipefail
-          ref="${MEKUGI_VERSION}"
-          if [[ "$ref" == pinned ]]; then
-            echo "version=pinned" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # Resolve moving refs (e.g. main) to their current commit SHA so Docker
-          # buildx cache invalidates when upstream advances while staying cached
-          # for pinned tags/SHAs.
-          sha="$(gh api "repos/mekugi-harness/mekugi/commits/${ref}" --jq '.sha' 2>/dev/null || echo "${ref}")"
-          echo "version=${ref}" >> "$GITHUB_OUTPUT"
-          echo "cache_bust=${sha}" >> "$GITHUB_OUTPUT"
-          echo "Resolved mekugi ref '${ref}' -> cache key '${sha}'"
-
       - name: Build and push by digest
         id: build
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: ${{ matrix.image.dockerfile }}
+          file: docker/mcp/Dockerfile
           platforms: ${{ matrix.platform.target }}
-          build-args: |
-            MEKUGI_VERSION=${{ steps.mekugi_ref.outputs.version }}
-            MEKUGI_CACHE_BUST=${{ steps.mekugi_ref.outputs.cache_bust }}
           labels: ${{ steps.meta.outputs.labels }}
-          outputs: type=image,name=${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.image.name }},push-by-digest=true,name-canonical=true,push=true
-          secrets: |
-            GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}
-          cache-from: type=gha,scope=${{ matrix.image.name }}-${{ matrix.platform.slug }}
-          cache-to: type=gha,scope=${{ matrix.image.name }}-${{ matrix.platform.slug }},mode=max
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ github.repository_owner }}/mekugi-mcp,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=mekugi-mcp-${{ matrix.platform.slug }}
+          cache-to: type=gha,scope=mekugi-mcp-${{ matrix.platform.slug }},mode=max
 
       - name: Export digest
         run: |
@@ -127,19 +93,15 @@ jobs:
       - name: Upload digest
         uses: actions/upload-artifact@v4
         with:
-          name: digests-${{ matrix.image.name }}-${{ matrix.platform.slug }}
+          name: digests-mekugi-mcp-${{ matrix.platform.slug }}
           path: /tmp/digests/*
           if-no-files-found: error
           retention-days: 1
 
   merge:
-    name: Merge manifest (${{ matrix.image }})
+    name: Merge manifest
     needs: build
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        image: [mekugi-mcp, mekugi-devbox]
 
     permissions:
       contents: read
@@ -150,7 +112,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: /tmp/digests
-          pattern: digests-${{ matrix.image }}-*
+          pattern: digests-mekugi-mcp-*
           merge-multiple: true
 
       - name: Set up Docker Buildx
@@ -160,7 +122,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.image }}
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/mekugi-mcp
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,prefix=sha-
@@ -178,9 +140,9 @@ jobs:
         working-directory: /tmp/digests
         run: |
           mapfile -t tags < <(jq -r '.tags[] | "-t", .' <<< "$DOCKER_METADATA_OUTPUT_JSON")
-          mapfile -t images < <(printf '${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.image }}@sha256:%s\n' *)
+          mapfile -t images < <(printf '${{ env.REGISTRY }}/${{ github.repository_owner }}/mekugi-mcp@sha256:%s\n' *)
           docker buildx imagetools create "${tags[@]}" "${images[@]}"
 
       - name: Inspect manifest
         run: |
-          docker buildx imagetools inspect "${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.image }}:${{ steps.meta.outputs.version }}"
+          docker buildx imagetools inspect "${{ env.REGISTRY }}/${{ github.repository_owner }}/mekugi-mcp:${{ steps.meta.outputs.version }}"

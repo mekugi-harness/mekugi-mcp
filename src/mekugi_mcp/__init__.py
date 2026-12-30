@@ -1,1 +1,1 @@
-"""Mekugi MCP server and devbox agent."""
+"""Mekugi MCP gateway for Gemini Web."""

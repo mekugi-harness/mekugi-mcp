@@ -1,23 +1,20 @@
-"""Unit tests for pragma parsing, apply_patch, schema sanitization, and auth config."""
+"""MCP wire contracts, Google authorization and Gemini-compatible discovery."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
+from uuid import UUID, uuid4
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fastmcp import Client, FastMCP
-from mekugi_mcp._transport import format_cell_id, parse_cell_route
 
+from mekugi_mcp import auth, server
 from mekugi_mcp.auth import build_google_auth_provider, enforce_allowed_email, parse_allowed_emails
-from mekugi_mcp.code_mode_docs import (
-    EXEC_TOOL_DESCRIPTION,
-    WAIT_TOOL_DESCRIPTION,
-    resolve_mcp_tool_descriptions,
-    resolve_mcp_tool_specs,
-)
 from mekugi_mcp.schema_sanitizer import (
     FORBIDDEN_SCHEMA_KEYS,
     GeminiSchemaSanitizerMiddleware,
@@ -26,17 +23,57 @@ from mekugi_mcp.schema_sanitizer import (
 from mekugi_mcp.server import create_mcp_server
 
 
-def test_exec_tool_docs_include_argv_stdin_env() -> None:
-    assert "argv" in EXEC_TOOL_DESCRIPTION
-    assert "stdin" in EXEC_TOOL_DESCRIPTION
-    assert "env" in EXEC_TOOL_DESCRIPTION
+@pytest.fixture
+def bridge(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
+    monkeypatch.setenv("AUTH_DISABLED", "true")
+    monkeypatch.setenv("MEKUGI_TURN_BRIDGE_URL", "http://bridge.test")
+    monkeypatch.setenv("MEKUGI_TURN_BRIDGE_TOKEN", uuid4().hex)
+    return []
 
 
-def test_exec_tool_docs_include_code_mode_client_example() -> None:
-    assert "For clients already in code mode" in EXEC_TOOL_DESCRIPTION
-    assert "text(await tools.exec_command(${JSON.stringify({ cmd })}));" in EXEC_TOOL_DESCRIPTION
-    assert "text(await tools.mcp__Devbox__exec({ code }));" in EXEC_TOOL_DESCRIPTION
-    assert "For native MCP clients" in EXEC_TOOL_DESCRIPTION
+def transport(requests: list[httpx.Request], *, status: int = 200) -> httpx.MockTransport:
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert request.url.host == "bridge.test"
+        assert (
+            request.headers["Authorization"] == "Bearer " + os.environ["MEKUGI_TURN_BRIDGE_TOKEN"]
+        )
+        if request.url.path == "/tool-specs":
+            return httpx.Response(
+                200,
+                json={
+                    "tools": [
+                        {
+                            "name": name,
+                            "description": f"From Mekugi: {name}",
+                            "inputSchema": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "properties": {"native": {"type": "string", "const": "example"}},
+                            },
+                        }
+                        for name in ("wait", "exec", "schedule_wakeup")
+                    ]
+                },
+            )
+        if request.url.path == "/health":
+            return httpx.Response(status, json={"status": "ok"})
+        assert request.method == "POST"
+        assert UUID(request.headers["Idempotency-Key"])
+        if status == 410:
+            return httpx.Response(status, text="Turn interrupted.")
+        if status != 200:
+            return httpx.Response(status, text="Private failure")
+        return httpx.Response(
+            status,
+            json={
+                "text": f"native{request.url.path}",
+                "success": request.url.path != "/wait",
+                "yielded": None,
+            },
+        )
+
+    return httpx.MockTransport(handle)
 
 
 def test_sanitize_gemini_schema_strips_forbidden_keys() -> None:
@@ -99,36 +136,18 @@ async def test_list_tools_preserves_parameter_names_matching_schema_keywords() -
     assert schema["properties"]["definitions"]["type"] == "integer"
 
 
-@pytest.mark.asyncio
-async def test_mcp_list_tools_gemini_safe_and_no_gate() -> None:
-    mcp = create_mcp_server(devbox_url="http://127.0.0.1:9", use_env_auth=False)
+async def test_mcp_list_tools_gemini_safe_and_no_gate(bridge) -> None:
+    mcp = create_mcp_server(transport=transport(bridge))
     async with Client(mcp) as client:
         tools = await client.list_tools()
 
-    names = {t.name for t in tools}
-    assert names == {
-        "exec",
-        "wait",
-        "list_boxes",
-        "schedule_wakeup",
-        "switch_project",
-    }
-    by_name = {t.name: t for t in tools}
-    assert "box" in by_name["exec"].input_schema["properties"]
-    assert by_name["exec"].input_schema["properties"]["box"]["type"] == "string"
-    assert "box" not in by_name["exec"].input_schema.get("required", [])
-    assert "box" in by_name["wait"].input_schema["properties"]
-    assert "For clients already in code mode" in by_name["exec"].description
-
+    assert {t.name for t in tools} == {"exec", "wait", "schedule_wakeup"}
     for tool in tools:
-        assert tool.annotations is not None
+        assert tool.description == f"From Mekugi: {tool.name}"
+        assert tool.input_schema == {"type": "object", "properties": {"native": {"type": "string"}}}
         assert tool.annotations.read_only_hint is True
         assert tool.annotations.destructive_hint is False
         assert tool.annotations.open_world_hint is False
-        schema_str = str(tool.input_schema)
-        assert "additionalProperties" not in schema_str
-        assert "$defs" not in schema_str
-        assert "$schema" not in schema_str
 
 
 def test_google_auth_provider_construction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -158,7 +177,7 @@ def test_google_auth_provider_construction(tmp_path: Path, monkeypatch: pytest.M
 
 @pytest.mark.asyncio
 async def test_mcp_http_oauth_discovery_protection_and_callback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bridge
 ) -> None:
     monkeypatch.delenv("AUTH_DISABLED", raising=False)
     monkeypatch.delenv("ALLOW_ALL_GOOGLE_USERS", raising=False)
@@ -169,7 +188,7 @@ async def test_mcp_http_oauth_discovery_protection_and_callback(
     monkeypatch.setenv("ALLOWED_EMAILS", "alice@example.com")
     monkeypatch.setenv("OAUTH_STORAGE_DIR", str(tmp_path / "oauth"))
 
-    mcp = create_mcp_server(devbox_url="http://127.0.0.1:9", use_env_auth=True)
+    mcp = create_mcp_server(transport=transport(bridge, status=503))
     app = mcp.http_app(path="/mcp")
     async with (
         app.router.lifespan_context(app),
@@ -197,371 +216,126 @@ async def test_mcp_http_oauth_discovery_protection_and_callback(
         assert "missing" in callback.text.lower() or "code" in callback.text.lower()
 
 
-@pytest.mark.asyncio
-async def test_mcp_serves_canonical_compiled_tool_descriptions() -> None:
-    mcp = create_mcp_server(devbox_url="http://127.0.0.1:9", use_env_auth=False)
-    async with Client(mcp) as client:
-        by_name = {t.name: t.description for t in await client.list_tools()}
-    assert by_name["exec"] == EXEC_TOOL_DESCRIPTION
-    assert by_name["wait"] == WAIT_TOOL_DESCRIPTION
+async def test_invalid_catalog_does_not_register_routes(bridge) -> None:
+    def invalid(request: httpx.Request) -> httpx.Response:
+        data = transport(bridge).handle_request(request).json()
+        data["tools"][0]["name"] = "health"
+        return httpx.Response(200, json=data)
 
-
-@pytest.mark.asyncio
-async def test_cluster_config_env_and_routing_errors(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    assert format_cell_id("gpu-1", "c1") == "gpu-1:c1"
-    assert parse_cell_route("gpu-1:c1", None, "local") == ("gpu-1", "c1")
-    assert parse_cell_route("c1", None, "local") == ("local", "c1")
-    with pytest.raises(ValueError, match="conflicting box"):
-        parse_cell_route("gpu-1:c1", "local", "local")
-
-    boxes_cfg = {
-        "default_box": "gpu-1",
-        "boxes": [
-            {"name": "local", "target": "grpc://127.0.0.1:9", "description": "Local box"},
-            {
-                "name": "gpu-1",
-                "target": "grpc://127.0.0.1:9",
-                "pool_size": 2,
-                "labels": {"gpu": "rtx4090"},
-            },
-        ],
-    }
-    cfg_file = tmp_path / "boxes.json"
-    cfg_file.write_text(json.dumps(boxes_cfg), encoding="utf-8")
-
-    monkeypatch.delenv("DEVBOXES_JSON", raising=False)
-    monkeypatch.setenv("DEVBOXES_FILE", str(cfg_file))
-    monkeypatch.setenv("DEFAULT_BOX", "")
-    mcp_from_file_default = create_mcp_server(use_env_auth=False)
-    async with Client(mcp_from_file_default) as client:
-        listed_default = await client.call_tool("list_boxes", {})
-        payload_default = json.loads(listed_default.content[0].text)  # type: ignore[union-attr]
-        assert payload_default["default_box"] == "gpu-1"
-
-    monkeypatch.setenv("DEFAULT_BOX", "local")
-    mcp = create_mcp_server(use_env_auth=False)
-    async with Client(mcp) as client:
-        listed = await client.call_tool("list_boxes", {})
-        payload = json.loads(listed.content[0].text)  # type: ignore[union-attr]
-        assert payload["default_box"] == "local"
-        assert [b["name"] for b in payload["boxes"]] == ["local", "gpu-1"]
-        assert payload["boxes"][0]["is_default"] is True
-        assert payload["boxes"][1]["pool_size"] == 2
-        assert payload["boxes"][1]["labels"] == {"gpu": "rtx4090"}
-
-        with pytest.raises(Exception, match="unknown box 'nope'"):
-            await client.call_tool("exec", {"code": 'text("hi");', "box": "nope"})
-
-
-def test_code_mode_docs_include_sbx_only_when_enabled():
-    from mekugi_mcp.code_mode_docs import resolve_mcp_tool_descriptions
-
-    exec_off, _, _ = resolve_mcp_tool_descriptions(sbx_enabled=False)
-    assert "sbx.create(" not in exec_off
-
-    exec_on, _, _ = resolve_mcp_tool_descriptions(sbx_enabled=True)
-    assert "sbx.create(" in exec_on
-    assert "sbx.pause(" in exec_on
-    assert "sbx.delete(" in exec_on
-
-
-def test_exec_tool_docs_match_mekugi_code_mode_contract() -> None:
-    specs = resolve_mcp_tool_specs(sbx_enabled=False)
-    desc = specs["exec_description"]
-    assert "view_image" not in desc
-    for token in (
-        "exec_command",
-        "wait_command",
-        "write_stdin",
-        "terminate",
-        "apply_patch",
-        "mfinspect",
-        "mcat",
-        "msymbol",
-        "mrun",
-        "request_user_input_async",
-        "send_message_to_user_async",
-        "ui.help()",
-        "mekugi:figure/",
-    ):
-        assert token in desc
-    assert "cell_id" in specs["wait_description"]
-    assert "RFC 3339" in specs["schedule_wakeup_description"]
-    assert "after" in specs["schedule_wakeup_params"]
-    assert "cwd" in specs["switch_project_params"]
-
-
-@pytest.mark.asyncio
-async def test_nested_messages_route_through_exec_and_wait(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from unittest.mock import AsyncMock
-
-    monkeypatch.setenv("MEKUGI_FIGURE_DIR", str(tmp_path))
-    transport = AsyncMock()
-    transport.default_box = "dev"
-    transport.sbx_enabled = False
-    item = {"type": "agentMessage", "delivery": "async", "text": "Working"}
-    transport.exec.return_value = {
-        "text": "Script running with cell ID dev:1",
-        "status": "yielded",
-        "cell_id": "dev:1",
-        "messages": [json.dumps({"item": item})],
-    }
-    transport.wait.return_value = {
-        "text": "Script completed",
-        "messages": [json.dumps({"item": item})],
-    }
-    mcp = create_mcp_server(cluster_transport=transport, use_env_auth=False)
-    async with Client(mcp) as client:
-        code = 'await tools.send_message_to_user_async({message:"Working"});'
-        await client.call_tool("exec", {"code": code})
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=mcp.http_app()), base_url="http://test"
-        ) as web:
-            listed = await web.get("/processes")
-            assert listed.json()["processes"][0]["processId"] == "dev:1"
-        result = await client.call_tool("wait", {"cell_id": "dev:1"})
-    output = result.content[0].text
-    assert "Working" not in output
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=mcp.http_app()), base_url="http://test"
-    ) as web:
-        receipt = await web.post("/receipts/lookup", json={"code": "wait:dev:1", "output": output})
-        assert receipt.json() == {"version": 2, "items": [item]}
-        stale = await web.post("/receipts/lookup", json={"code": "wait:dev:2", "output": output})
-        assert stale.status_code == 404
-        assert (await web.post("/receipts/lookup", content=b"{")).status_code == 400
-
-        async def chunks():
-            for _ in range(3):
-                yield b"x" * (1 << 20)
-
-        oversized = await web.post("/receipts/lookup", content=chunks())
-        assert oversized.status_code == 413
-
-
-@pytest.mark.asyncio
-async def test_gemini_wakeup_receipt() -> None:
-    from unittest.mock import AsyncMock
-
-    from fastmcp.exceptions import ToolError
-
-    transport = AsyncMock()
-    transport.sbx_enabled = False
-    mcp = create_mcp_server(cluster_transport=transport, use_env_auth=False)
-    ticket = "b" * 32
-    result_json = json.dumps({"id": "native-wakeup", "at": "2030-01-01T00:00:00Z"})
-    transport.schedule_wakeup.return_value = result_json
-    args = {"after": "15m", "reason": "Check CI", "ticket": ticket}
-    async with Client(mcp) as client:
-        with pytest.raises(ToolError, match="ticket"):
-            await client.call_tool("schedule_wakeup", {"after": "15m", "reason": "Check CI"})
-        with pytest.raises(ToolError, match="ticket"):
-            await client.call_tool("schedule_wakeup", {**args, "ticket": "../bad"})
-        transport.schedule_wakeup.assert_not_awaited()
-        result = await client.call_tool("schedule_wakeup", args)
-        assert result.content[0].text == result_json
-        transport.schedule_wakeup.assert_awaited_once()
-        assert transport.schedule_wakeup.await_args.args[0] == ticket
-        assert transport.schedule_wakeup.await_args.args[2] == "Check CI"
-        transport.schedule_wakeup.side_effect = RuntimeError("devbox offline")
-        with pytest.raises(ToolError, match="devbox offline"):
-            await client.call_tool("schedule_wakeup", args)
-
-
-@pytest.mark.asyncio
-async def test_schedule_wakeup_and_switch_project_tools() -> None:
-    from datetime import UTC, datetime, timedelta
-    from unittest.mock import AsyncMock
-
-    from fastmcp.exceptions import ToolError
-
-    transport = AsyncMock()
-    transport.sbx_enabled = False
-    ticket = "b" * 32
-    transport.schedule_wakeup.return_value = '{"id":"owner"}'
-    mcp = create_mcp_server(cluster_transport=transport, use_env_auth=False)
-    async with Client(mcp) as client:
-        with pytest.raises(ToolError, match="ticket"):
-            await client.call_tool(
-                "schedule_wakeup",
-                {"after": "5m", "reason": "Check CI status"},
-            )
-        transport.schedule_wakeup.assert_not_awaited()
-
-        before = datetime.now(UTC).replace(microsecond=0)
-        await client.call_tool(
-            "schedule_wakeup",
-            {"after": "5m", "reason": "Check CI status", "ticket": ticket},
-        )
-        due = datetime.fromisoformat(transport.schedule_wakeup.await_args.args[1])
-        assert before <= due - timedelta(minutes=5) <= datetime.now(UTC)
-
-        future = (datetime.now(UTC) + timedelta(hours=1)).replace(microsecond=0)
-        await client.call_tool("schedule_wakeup", {"at": future.isoformat(), "ticket": ticket})
-        assert datetime.fromisoformat(transport.schedule_wakeup.await_args.args[1]) == future
-
-        for bad in (
-            {},
-            {"after": "5m", "at": future.isoformat()},
-            {"after": "0s"},
-            {"after": "-5m"},
-            {"after": "5w"},
-            {"at": "2020-01-01T00:00:00Z"},
-            {"at": "2099-01-01T00:00:00"},
-            {"after": "5m", "reason": "   "},
-            {"after": "5m", "reason": "x" * 513},
-        ):
-            with pytest.raises(ToolError):
-                await client.call_tool("schedule_wakeup", {**bad, "ticket": ticket})
-
-        sw = await client.call_tool("switch_project", {"cwd": "/home/yusing/projects/mekugi"})
-        assert sw.content[0].text == "Project: /home/yusing/projects/mekugi"
-
-        for bad_cwd in ("", "relative/path", "   "):
-            with pytest.raises(ToolError):
-                await client.call_tool("switch_project", {"cwd": bad_cwd})
-
-    class RecordingTransport:
-        default_box = "arch-dev"
-        calls: list[dict[str, object]] = []
-
-        async def exec(
-            self,
-            code: str,
-            *,
-            box_name=None,
-            yield_time_ms=10_000,
-            max_output_tokens=10_000,
-            workdir=None,
-        ):
-            self.calls.append({"code": code, "box_name": box_name, "workdir": workdir})
-            return {"text": "ok", "figures": []}
-
-        async def wait(self, *args, **kwargs):
-            return {"text": "ok", "figures": []}
-
-        async def list_boxes(self):
-            return []
-
-    rec = RecordingTransport()
-    mcp2 = create_mcp_server(cluster_transport=rec, use_env_auth=False)
-    async with Client(mcp2) as client2:
-        await client2.call_tool("exec", {"code": "text(1);"}, raise_on_error=True)
-        assert rec.calls[-1]["workdir"] is None
-        await client2.call_tool("switch_project", {"cwd": "/srv/next-project"})
-        await client2.call_tool("exec", {"code": "text(2);"}, raise_on_error=True)
-        assert rec.calls[-1]["workdir"] == "/srv/next-project"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("ticketed", [False, True])
-async def test_process_listing_hides_turn_tickets_not_commit_ids(ticketed: bool) -> None:
-    from unittest.mock import AsyncMock
-
-    transport = AsyncMock()
-    transport.default_box = "dev"
-    transport.sbx_enabled = False
-    ticket = "c" * 32
-    code = 'text(await tools.exec_command({cmd:"git show ' + "d" * 40 + '"}))'
-    cell = "dev:2"
-    if ticketed:
-        code = f'// @exec: {{"receipt":"{ticket}"}}\n' + code
-        cell = f"dev:turn-{ticket}-2"
-    server = create_mcp_server(cluster_transport=transport, use_env_auth=False)
-    async with (
-        Client(server) as client,
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=server.http_app()), base_url="http://test"
-        ) as web,
-    ):
-
-        async def execute(*args, **kwargs):
-            listing = (await web.get("/processes")).json()["processes"]
-            assert [p["command"] for p in listing] == ([] if ticketed else [code])
-            return {"status": "yielded", "cell_id": cell, "text": "Ready"}
-
-        transport.exec.side_effect = execute
-        await client.call_tool("exec", {"code": code})
-        listing = (await web.get("/processes")).json()["processes"]
-        assert [p["processId"] for p in listing] == ([] if ticketed else [cell])
-
-
-@pytest.mark.asyncio
-async def test_processes_endpoints_track_yielded_cells_and_stop() -> None:
-    from starlette.testclient import TestClient
-
-    class FakeTransport:
-        default_box = "arch-dev"
-        terminated: list[tuple[str, str | None, bool]] = []
-
-        async def exec(
-            self, code: str, *, box_name=None, yield_time_ms=10_000, max_output_tokens=10_000
-        ):
-            cell_id = f"{self.default_box}:cell-42"
-            return {
-                "text": f"Script running with cell ID {cell_id}.",
-                "cell_id": cell_id,
-                "status": "yielded",
-                "figures": [],
-            }
-
-        async def wait(
-            self,
-            cell_id: str,
-            *,
-            box_name=None,
-            yield_time_ms=10_000,
-            max_output_tokens=10_000,
-            terminate=False,
-        ):
-            self.terminated.append((cell_id, box_name, terminate))
-            return {"text": "Terminated.", "figures": []}
-
-        async def list_boxes(self, *, probe_timeout_ms=2_000):
-            return []
-
-        async def health_all(self, *, probe_timeout_ms=2_000):
-            return {"status": "ok", "default_box": "arch-dev", "boxes": []}
-
-    fake = FakeTransport()
-    mcp = create_mcp_server(cluster_transport=fake, use_env_auth=False)
+    mcp = create_mcp_server(transport=httpx.MockTransport(invalid))
     app = mcp.http_app(path="/mcp")
+    with pytest.raises(RuntimeError, match="Unexpected Mekugi"):
+        async with app.router.lifespan_context(app):
+            pytest.fail("Untrusted route registered")
+
+
+async def test_turn_actions_are_native_and_preserve_errors(bridge) -> None:
+    mcp = create_mcp_server(transport=transport(bridge))
     async with Client(mcp) as client:
-        res = await client.call_tool(
-            "exec", {"code": "await tools.exec_command({ cmd: 'sleep 30' });"}
+        ids = set()
+        for name, args in (
+            ("exec", {"code": "text(1)"}),
+            ("wait", {"cell_id": "1.signature", "ticket": uuid4().hex}),
+            ("schedule_wakeup", {"after": "5m", "ticket": uuid4().hex}),
+        ):
+            reply = await client.call_tool(name, args, raise_on_error=False)
+            assert reply.content[0].text == f"native/{name}"
+            assert reply.is_error == (name == "wait")
+            call = bridge[-1]
+            assert call.url.path == f"/{name}" and json.loads(call.content) == args
+            ids.add(call.headers["Idempotency-Key"])
+        assert len(ids) == 3
+
+
+@pytest.mark.parametrize(
+    "status, message", [(410, "Turn interrupted"), (401, "unavailable"), (502, "unavailable")]
+)
+async def test_bridge_failure_never_retries_or_exposes_internals(bridge, status, message) -> None:
+    mcp = create_mcp_server(transport=transport(bridge, status=status))
+    async with Client(mcp) as client:
+        error = await client.call_tool("exec", {"code": "text(1)"}, raise_on_error=False)
+        assert error.is_error and message in error.content[0].text
+        assert "Private failure" not in error.content[0].text
+    assert [r.url.path for r in bridge] == ["/tool-specs", "/exec"]
+
+
+async def test_wall_timeout_cancels_pending_hop(bridge, monkeypatch) -> None:
+    monkeypatch.setattr(server, "CALL_TIMEOUT", 0.025)
+    stub = transport(bridge)
+    cancelled = asyncio.Event()
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/exec":
+            try:
+                await asyncio.sleep(1)
+            finally:
+                cancelled.set()
+        return await stub.handle_async_request(request)
+
+    async with Client(create_mcp_server(transport=httpx.MockTransport(slow))) as client:
+        error = await client.call_tool("exec", {"code": "text(1)"}, raise_on_error=False)
+        assert error.is_error and "unavailable" in error.content[0].text
+        assert cancelled.is_set()
+
+
+async def test_account_check_precedes_native_call(bridge, monkeypatch) -> None:
+    monkeypatch.setenv("ALLOWED_EMAILS", "Alice@example.com")
+    monkeypatch.setattr(server, "build_google_auth_provider", lambda: object())
+    token = SimpleNamespace(claims={"email": "mallory@example.com"})
+    monkeypatch.setattr(auth, "get_access_token", lambda: token)
+    async with Client(create_mcp_server(transport=transport(bridge))) as client:
+        error = await client.call_tool("exec", {}, raise_on_error=False)
+        assert error.is_error and "not authorized" in error.content[0].text
+        assert [r.url.path for r in bridge] == ["/tool-specs"]
+        token.claims["email"] = "alice@example.com"
+        assert not (await client.call_tool("exec", {})).is_error
+
+
+async def test_streamable_http_retry_identity(bridge) -> None:
+    mcp = create_mcp_server(transport=transport(bridge))
+    app = mcp.http_app(path="/mcp", transport="streamable-http", json_response=True)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="https://mcp.example.com",
+            headers={"Accept": "application/json, text/event-stream"},
+        ) as client,
+    ):
+        health = await client.get("/health")
+        assert health.status_code == 200 and health.json() == {"status": "ok"}
+        initialized = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "clientInfo": {"name": "smoke", "version": "1"},
+                    "capabilities": {},
+                },
+            },
         )
-        assert "arch-dev:cell-42" in res.content[0].text
+        client.headers["Mcp-Session-Id"] = initialized.headers["mcp-session-id"]
+        client.headers["Mcp-Protocol-Version"] = initialized.json()["result"]["protocolVersion"]
+        await client.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"})
 
-    http = TestClient(app)
-    listed = http.get("/processes")
-    assert listed.status_code == 200
-    procs = listed.json()["processes"]
-    assert len(procs) == 1
-    assert procs[0]["mcpSessionId"] == "arch-dev"
-    assert procs[0]["processId"] == "arch-dev:cell-42"
-    assert "sleep 30" in procs[0]["command"]
+        async def send(rpc_id, args, meta=None):
+            params = {"name": "exec", "arguments": args}
+            if meta:
+                params["_meta"] = meta
+            response = await client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "method": "tools/call", "id": rpc_id, "params": params},
+            )
+            assert response.json()["result"]["content"][0]["text"] == "native/exec"
+            return bridge[-1].headers["Idempotency-Key"], bridge[-1].content
 
-    stopped = http.post("/processes/arch-dev/arch-dev:cell-42/stop")
-    assert stopped.status_code == 200
-    assert stopped.json() == {"ok": True}
-    assert fake.terminated == [("arch-dev:cell-42", None, True)]
-
-    after = http.get("/processes")
-    assert after.status_code == 200
-    assert after.json()["processes"] == []
-
-
-def test_tool_descriptions_lead_with_devbox_routing_summary() -> None:
-    from mekugi_mcp.code_mode_docs import EXEC_SUMMARY_LINE, WAIT_SUMMARY_LINE
-    from mekugi_mcp.server import LIST_BOXES_DESCRIPTION, SERVER_INSTRUCTIONS
-
-    exec_desc, wait_desc, source_ref = resolve_mcp_tool_descriptions(sbx_enabled=False)
-    assert source_ref == "compiled-codex-tools"
-    assert exec_desc.splitlines()[0] == EXEC_SUMMARY_LINE
-    assert wait_desc.splitlines()[0] == WAIT_SUMMARY_LINE
-    assert "remote Linux/macOS devbox hosts and Docker sandboxes" in LIST_BOXES_DESCRIPTION
-    assert "V8 code-mode runtime" in SERVER_INSTRUCTIONS
+        args = {"code": "text(1)", "yield_time_ms": 1}
+        first = await send(1, args)
+        assert first == await send(1, dict(reversed(args.items())))
+        assert first != await send(2, args)
+        for original in (uuid4().hex, 42, 0):
+            meta = {"io.mekugi/request-id": original}
+            assert await send(3, args, meta) == await send(4, args, meta)
