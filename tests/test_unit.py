@@ -339,3 +339,90 @@ async def test_streamable_http_retry_identity(bridge) -> None:
         for original in (uuid4().hex, 42, 0):
             meta = {"io.mekugi/request-id": original}
             assert await send(3, args, meta) == await send(4, args, meta)
+
+
+async def test_list_tools_refreshes_catalog_when_bridge_changes(bridge, monkeypatch) -> None:
+    monkeypatch.setattr(server, "CATALOG_REFRESH_INTERVAL", 0.0)
+    version = {"n": 1}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        bridge.append(request)
+        if request.url.path == "/tool-specs":
+            n = version["n"]
+            return httpx.Response(
+                200,
+                json={
+                    "tools": [
+                        {
+                            "name": name,
+                            "description": f"From Mekugi v{n}: {name}",
+                            "inputSchema": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "properties": {f"v{n}": {"type": "string", "const": "ok"}},
+                            },
+                        }
+                        for name in ("wait", "exec", "schedule_wakeup")
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"status": "ok"})
+
+    mcp = create_mcp_server(transport=httpx.MockTransport(handle))
+    async with Client(mcp) as client:
+        first = {t.name: t for t in await client.list_tools()}
+        assert first["exec"].description == "From Mekugi v1: exec"
+        assert first["exec"].input_schema == {
+            "type": "object",
+            "properties": {"v1": {"type": "string"}},
+        }
+
+        version["n"] = 2
+        second = {t.name: t for t in await client.list_tools()}
+        assert second["exec"].description == "From Mekugi v2: exec"
+        assert second["exec"].input_schema == {
+            "type": "object",
+            "properties": {"v2": {"type": "string"}},
+        }
+
+
+async def test_list_tools_keeps_last_good_catalog_on_refresh_failure(bridge, monkeypatch) -> None:
+    monkeypatch.setattr(server, "CATALOG_REFRESH_INTERVAL", 0.0)
+    mode = {"state": "ok"}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        bridge.append(request)
+        if request.url.path != "/tool-specs":
+            return httpx.Response(200, json={"status": "ok"})
+        if mode["state"] == "error":
+            return httpx.Response(503, text="restarting")
+        if mode["state"] == "invalid":
+            return httpx.Response(
+                200,
+                json={
+                    "tools": [
+                        {"name": "health", "description": "bad", "inputSchema": {"type": "object"}}
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "tools": [
+                    {
+                        "name": name,
+                        "description": f"Stable: {name}",
+                        "inputSchema": {"type": "object", "properties": {}},
+                    }
+                    for name in ("wait", "exec", "schedule_wakeup")
+                ]
+            },
+        )
+
+    mcp = create_mcp_server(transport=httpx.MockTransport(handle))
+    async with Client(mcp) as client:
+        for state in ("error", "invalid"):
+            mode["state"] = state
+            tools = await client.list_tools()
+            assert {t.name for t in tools} == {"exec", "wait", "schedule_wakeup"}
+            assert all(t.description == f"Stable: {t.name}" for t in tools)

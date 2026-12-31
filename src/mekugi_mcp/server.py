@@ -6,8 +6,9 @@ import asyncio
 import json
 import logging
 import os
+import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -16,6 +17,7 @@ import uvicorn
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_context
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool, ToolResult
 from pydantic import BaseModel, ValidationError
 from starlette.requests import Request
@@ -34,7 +36,11 @@ Show an interactive view once: a `mekugi-ui` fence in the reply or the `ui` tag 
 
 # Includes pool and network time. Never replay a call after an uncertain outcome.
 CALL_TIMEOUT = 24.5
+CATALOG_TIMEOUT = 5.0
+CATALOG_REFRESH_INTERVAL = 5.0
+EXPECTED_TOOLS = ["exec", "schedule_wakeup", "wait"]
 UNAVAILABLE = "Mekugi turn bridge unavailable. Check the turn before repeating any operation."
+logger = logging.getLogger(__name__)
 
 
 class Spec(BaseModel):
@@ -125,27 +131,61 @@ def create_mcp_server(*, transport: httpx.AsyncBaseTransport | None = None) -> F
                 raise ToolError("Google account not authorized for Mekugi.") from None
             return await forward(client, self.name, arguments)
 
+    catalog_lock = asyncio.Lock()
+    catalog_bytes: bytes | None = None
+    catalog_refreshed_at = 0.0
+
+    async def refresh_catalog(server: FastMCP, *, force: bool = False) -> None:
+        nonlocal catalog_bytes, catalog_refreshed_at
+        async with catalog_lock:
+            now = time.monotonic()
+            if (
+                not force
+                and catalog_bytes is not None
+                and now - catalog_refreshed_at < CATALOG_REFRESH_INTERVAL
+            ):
+                return
+            response = await client.get("/tool-specs", timeout=CATALOG_TIMEOUT)
+            response.raise_for_status()
+            raw = response.content
+            if raw != catalog_bytes:
+                specs = Catalog.model_validate_json(raw, strict=True).tools
+                if sorted(spec.name for spec in specs) != EXPECTED_TOOLS:
+                    raise RuntimeError("Unexpected Mekugi turn bridge catalog.")
+                for spec in specs:
+                    server.add_tool(
+                        TurnTool(
+                            name=spec.name,
+                            description=spec.description,
+                            parameters=spec.inputSchema,
+                            annotations={
+                                "readOnlyHint": no_gate,
+                                "destructiveHint": not no_gate,
+                                "openWorldHint": not no_gate,
+                            },
+                        )
+                    )
+                catalog_bytes = raw
+            catalog_refreshed_at = time.monotonic()
+
+    class CatalogRefreshMiddleware(Middleware):
+        """Refreshes the native turn-bridge catalog on tools/list."""
+
+        async def on_list_tools(
+            self,
+            context: MiddlewareContext[Any],
+            call_next: CallNext[Any, Sequence[Tool]],
+        ) -> Sequence[Tool]:
+            try:
+                await refresh_catalog(mcp)
+            except (TimeoutError, httpx.HTTPError, ValidationError, RuntimeError) as exc:
+                logger.warning("Failed to refresh Mekugi turn bridge catalog: %s", exc)
+            return await call_next(context)
+
     @asynccontextmanager
     async def lifespan(server: FastMCP) -> AsyncIterator[None]:
         async with client:
-            response = await client.get("/tool-specs", timeout=5)
-            response.raise_for_status()
-            specs = Catalog.model_validate_json(response.content, strict=True).tools
-            if sorted(spec.name for spec in specs) != ["exec", "schedule_wakeup", "wait"]:
-                raise RuntimeError("Unexpected Mekugi turn bridge catalog.")
-            for spec in specs:
-                server.add_tool(
-                    TurnTool(
-                        name=spec.name,
-                        description=spec.description,
-                        parameters=spec.inputSchema,
-                        annotations={
-                            "readOnlyHint": no_gate,
-                            "destructiveHint": not no_gate,
-                            "openWorldHint": not no_gate,
-                        },
-                    )
-                )
+            await refresh_catalog(server, force=True)
             yield
 
     mcp = FastMCP(
@@ -153,7 +193,8 @@ def create_mcp_server(*, transport: httpx.AsyncBaseTransport | None = None) -> F
         instructions=SERVER_INSTRUCTIONS,
         auth=auth,
         lifespan=lifespan,
-        middleware=[GeminiSchemaSanitizerMiddleware()],
+        on_duplicate="replace",
+        middleware=[CatalogRefreshMiddleware(), GeminiSchemaSanitizerMiddleware()],
     )
 
     @mcp.custom_route("/health", methods=["GET"])
