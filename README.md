@@ -15,6 +15,9 @@ Use a Mekugi build that supports `--turn-bridge-listen`, a private
 Tailscale route from the gateway to that host, and an HTTPS origin for
 the public MCP endpoint. The Compose example uses Cloudflare Tunnel.
 
+Upgrade the gateway and bridge together. The gateway starts only if
+the bridge advertises exactly `exec` and `wait` at `/tool-specs`.
+
 ### 1. Start the private bridge
 
 Run the matching `mekugi-app-server` binary on the execution host, under
@@ -70,10 +73,11 @@ For a configured MCP server, ask Gemini to discover the tool in
 
 - `exec` sends JavaScript with the current turn's receipt pragma.
 - `wait` resumes or stops a yielded cell using its full ID and that
-  turn's ticket. The default yield is 10 seconds, capped at 20 seconds.
+  turn's ticket. The default and maximum yield are 20 seconds.
   Keep waiting on the returned ID during a pending approval.
-- `schedule_wakeup` takes the turn ticket and either `after` or `at`.
-  The native thread owns the timer.
+- Inside `exec`, use `tools.wait_for({session_ids: [id]})` for commands.
+  Add `after` or `at` for a deadline. Omit IDs and pass a time for an
+  independent one-shot reminder on a saved main thread.
 
 The public endpoint uses Streamable HTTP. Use distinct JSON-RPC IDs for
 new calls. Reuse an ID only for the same request in the same session.

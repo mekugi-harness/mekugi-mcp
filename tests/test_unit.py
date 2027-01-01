@@ -52,7 +52,7 @@ def transport(requests: list[httpx.Request], *, status: int = 200) -> httpx.Mock
                                 "properties": {"native": {"type": "string", "const": "example"}},
                             },
                         }
-                        for name in ("wait", "exec", "schedule_wakeup")
+                        for name in ("wait", "exec")
                     ]
                 },
             )
@@ -141,7 +141,7 @@ async def test_mcp_list_tools_gemini_safe_and_no_gate(bridge) -> None:
     async with Client(mcp) as client:
         tools = await client.list_tools()
 
-    assert {t.name for t in tools} == {"exec", "wait", "schedule_wakeup"}
+    assert {t.name for t in tools} == {"exec", "wait"}
     for tool in tools:
         assert tool.description == f"From Mekugi: {tool.name}"
         assert tool.input_schema == {"type": "object", "properties": {"native": {"type": "string"}}}
@@ -234,9 +234,8 @@ async def test_turn_actions_are_native_and_preserve_errors(bridge) -> None:
     async with Client(mcp) as client:
         ids = set()
         for name, args in (
-            ("exec", {"code": "text(1)"}),
+            ("exec", {"code": 'text(await tools.wait_for({after:"5m"}))'}),
             ("wait", {"cell_id": "1.signature", "ticket": uuid4().hex}),
-            ("schedule_wakeup", {"after": "5m", "ticket": uuid4().hex}),
         ):
             reply = await client.call_tool(name, args, raise_on_error=False)
             assert reply.content[0].text == f"native/{name}"
@@ -244,7 +243,7 @@ async def test_turn_actions_are_native_and_preserve_errors(bridge) -> None:
             call = bridge[-1]
             assert call.url.path == f"/{name}" and json.loads(call.content) == args
             ids.add(call.headers["Idempotency-Key"])
-        assert len(ids) == 3
+        assert len(ids) == 2
 
 
 @pytest.mark.parametrize(
@@ -362,7 +361,7 @@ async def test_list_tools_refreshes_catalog_when_bridge_changes(bridge, monkeypa
                                 "properties": {f"v{n}": {"type": "string", "const": "ok"}},
                             },
                         }
-                        for name in ("wait", "exec", "schedule_wakeup")
+                        for name in ("wait", "exec")
                     ]
                 },
             )
@@ -414,7 +413,7 @@ async def test_list_tools_keeps_last_good_catalog_on_refresh_failure(bridge, mon
                         "description": f"Stable: {name}",
                         "inputSchema": {"type": "object", "properties": {}},
                     }
-                    for name in ("wait", "exec", "schedule_wakeup")
+                    for name in ("wait", "exec")
                 ]
             },
         )
@@ -424,5 +423,5 @@ async def test_list_tools_keeps_last_good_catalog_on_refresh_failure(bridge, mon
         for state in ("error", "invalid"):
             mode["state"] = state
             tools = await client.list_tools()
-            assert {t.name for t in tools} == {"exec", "wait", "schedule_wakeup"}
+            assert {t.name for t in tools} == {"exec", "wait"}
             assert all(t.description == f"Stable: {t.name}" for t in tools)

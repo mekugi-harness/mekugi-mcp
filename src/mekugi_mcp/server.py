@@ -38,7 +38,7 @@ Show an interactive view once: a `mekugi-ui` fence in the reply or the `ui` tag 
 CALL_TIMEOUT = 24.5
 CATALOG_TIMEOUT = 5.0
 CATALOG_REFRESH_INTERVAL = 5.0
-EXPECTED_TOOLS = ["exec", "schedule_wakeup", "wait"]
+EXPECTED_TOOLS = ["exec", "wait"]
 UNAVAILABLE = "Mekugi turn bridge unavailable. Check the turn before repeating any operation."
 logger = logging.getLogger(__name__)
 
