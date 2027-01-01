@@ -425,3 +425,62 @@ async def test_list_tools_keeps_last_good_catalog_on_refresh_failure(bridge, mon
             tools = await client.list_tools()
             assert {t.name for t in tools} == {"exec", "wait"}
             assert all(t.description == f"Stable: {t.name}" for t in tools)
+
+
+async def test_forward_retries_connect_error_with_same_idempotency_key(bridge, monkeypatch) -> None:
+    monkeypatch.setattr(server, "CONNECT_RETRY_DELAYS", (0.0, 0.0, 0.0))
+    stub = transport(bridge)
+    exec_attempts = 0
+    seen_keys: list[str] = []
+
+    def flaky(request: httpx.Request) -> httpx.Response:
+        nonlocal exec_attempts
+        if request.url.path == "/exec":
+            exec_attempts += 1
+            seen_keys.append(request.headers["Idempotency-Key"])
+            if exec_attempts < 3:
+                raise httpx.ConnectError("connection refused", request=request)
+        return stub.handle_request(request)
+
+    async with Client(create_mcp_server(transport=httpx.MockTransport(flaky))) as client:
+        result = await client.call_tool("exec", {"code": "text(1)"})
+        assert not result.is_error
+        assert result.content[0].text == "native/exec"
+        assert exec_attempts == 3
+        assert len(set(seen_keys)) == 1
+
+
+async def test_forward_does_not_retry_post_connect_errors(bridge, monkeypatch) -> None:
+    monkeypatch.setattr(server, "CONNECT_RETRY_DELAYS", (0.0, 0.0))
+    stub = transport(bridge)
+    exec_attempts = 0
+
+    def fail_after_send(request: httpx.Request) -> httpx.Response:
+        nonlocal exec_attempts
+        if request.url.path == "/exec":
+            exec_attempts += 1
+            raise httpx.ReadError("connection reset", request=request)
+        return stub.handle_request(request)
+
+    async with Client(create_mcp_server(transport=httpx.MockTransport(fail_after_send))) as client:
+        error = await client.call_tool("exec", {"code": "text(1)"}, raise_on_error=False)
+        assert error.is_error and "unavailable" in error.content[0].text
+        assert exec_attempts == 1
+
+
+async def test_forward_gives_up_after_connect_retries_exhausted(bridge, monkeypatch) -> None:
+    monkeypatch.setattr(server, "CONNECT_RETRY_DELAYS", (0.0, 0.0))
+    stub = transport(bridge)
+    exec_attempts = 0
+
+    def always_refused(request: httpx.Request) -> httpx.Response:
+        nonlocal exec_attempts
+        if request.url.path == "/exec":
+            exec_attempts += 1
+            raise httpx.ConnectError("connection refused", request=request)
+        return stub.handle_request(request)
+
+    async with Client(create_mcp_server(transport=httpx.MockTransport(always_refused))) as client:
+        error = await client.call_tool("exec", {"code": "text(1)"}, raise_on_error=False)
+        assert error.is_error and "unavailable" in error.content[0].text
+        assert exec_attempts == 3

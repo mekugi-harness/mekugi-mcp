@@ -36,6 +36,8 @@ Show an interactive view once: a `mekugi-ui` fence in the reply or the `ui` tag 
 
 # Includes pool and network time. Never replay a call after an uncertain outcome.
 CALL_TIMEOUT = 24.5
+# Pre-connect retries only (ConnectError means no bytes reached the turn bridge).
+CONNECT_RETRY_DELAYS = (0.25, 0.5, 1.0, 1.5, 2.0)
 CATALOG_TIMEOUT = 5.0
 CATALOG_REFRESH_INTERVAL = 5.0
 EXPECTED_TOOLS = ["exec", "wait"]
@@ -78,15 +80,26 @@ def request_key() -> str:
 
 
 async def forward(client: httpx.AsyncClient, name: str, args: dict[str, Any]) -> ToolResult:
+    headers = {"Idempotency-Key": request_key(), "Content-Type": "application/json"}
+    content = json.dumps(args, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     try:
         async with asyncio.timeout(CALL_TIMEOUT):
-            response = await client.post(
-                f"/{name}",
-                headers={"Idempotency-Key": request_key(), "Content-Type": "application/json"},
-                content=json.dumps(
-                    args, sort_keys=True, separators=(",", ":"), allow_nan=False
-                ).encode(),
-            )
+            response: httpx.Response | None = None
+            for attempt, delay in enumerate((*CONNECT_RETRY_DELAYS, None)):
+                try:
+                    response = await client.post(f"/{name}", headers=headers, content=content)
+                    break
+                except httpx.ConnectError:
+                    if delay is None:
+                        raise
+                    logger.warning(
+                        "Turn bridge connect failed on /%s (attempt %d); retrying in %.2fs",
+                        name,
+                        attempt + 1,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+            assert response is not None
             if response.status_code in (400, 410):
                 # Only these statuses carry a caller-facing reason from Mekugi.
                 raise ToolError(response.text)
